@@ -317,6 +317,7 @@ class NativeIndex:
         X_uns = pull_csr(2)
         X_amb = pull_csr(3)
         X_iso = pull_csr(4) if compute_isoforms else None
+        X_int = pull_csr(5)
 
         if n > 0:
             obs_df = pd.DataFrame(
@@ -346,6 +347,8 @@ class NativeIndex:
         adata.layers["spliced"] = X_spl
         adata.layers["unspliced"] = X_uns
         adata.layers["ambiguous"] = X_amb
+        if X_int.nnz > 0:
+            adata.layers["internal_reads"] = X_int
         if X_iso is not None:
             adata.uns["vernier_isoform_matrix"] = X_iso
             adata.uns["vernier_tx_ids"] = [t[0] if isinstance(t, tuple) else t for t in txs_meta]

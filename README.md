@@ -16,6 +16,12 @@ https://github.com/user-attachments/assets/ef5f24b3-3446-48e9-96f6-bd140c9bcd3f
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
 - **Direct handoff.** Output is an unfiltered, ambient-preserving `AnnData` that goes straight into `Meniscus().fit_transform(adata)`.
 
+## What's new in v0.4.2
+
+- **Unique 1-edit whitelist match (#1):** Whitelist barcode rescue now requires a unique 1-substitution neighbor across native and Python paths (no arbitrary first-match tie-breaking; whitelist-free mode unchanged).
+- **Smart-seq3 / Smart-seq3xpress auto-detection:** Automatically detects 5'-anchored UMI-tag reads, deduplicates them into `adata.X`, and stores untagged internal Tn5 reads in `adata.layers['internal_reads']`.
+- **Dead-cycle-N chemistry detection:** Uses conditional non-N agreement and squared Cohen's kappa window ranking (76/76 real dataset detections exact).
+
 ## What's new in v0.4.1
 
 - **v0.4.1 CPU speedup & FIFO streaming:** 2.9x–3.8x faster mapping (PBMC 2M plain 4.76 s / 420,602 pairs/s on 32 cores, 1.68x faster than STARsolo at 6.60 GB peak RAM; PBMC 20M gz 48.95 s, 55.99 s wall via FIFO) with runtime-dispatched AVX2/FMA/BMI2 and portable scalar fallback. Single-pass paired `.fastq.gz` streaming works on POSIX FIFOs/pipes with zero rewind.
@@ -81,7 +87,7 @@ All numbers are in [`benchmarks/numbers.json`](benchmarks/numbers.json). Peak me
 
 | Tool | Scope | Index build | Build peak RAM | Index on disk | 2M PBMC end-to-end | PBMC peak RAM | Flags / whitelist |
 |---|---|---:|---:|---:|---:|---:|---|
-| **VERNIER v0.4.1** | **Whole genome + splice (short and long)** | **39.9 s** | **5.98 GB** | **2.96 GB** | **16.94 s** | **6.54 GB** | **0 / none** |
+| **VERNIER v0.4.2** | **Whole genome + splice (short and long)** | **39.9 s** | **5.98 GB** | **2.96 GB** | **16.94 s** | **6.54 GB** | **0 / none** |
 | `STARsolo` (EM) 2.7.10b | Whole genome + splice (short) | 1,247.9 s | 34.97 GB | 27.79 GB | 13.87 s | 33.64 GB | 8 / required |
 | `minimap2` 2.31 (splice) | Whole genome + splice (long) | 82.5 s | 19.10 GB | 11.01 GB | — | — | Long reads only |
 | `kallisto\|bustools` 0.52 | Transcriptome only | 153.2 s | 4.12 GB | 0.40 GB | 22.05 s | 4.01 GB | 4 / required |
@@ -98,7 +104,7 @@ All numbers are in [`benchmarks/numbers.json`](benchmarks/numbers.json). Peak me
 - **Blind chemistry:** 15/15 exact layouts across 10x 3' v2/v3, 10x 5', R1/R2-swapped 10x, shallow 10x, Drop-seq, Parse, inDrop, Smart-seq2, PacBio Kinnex, noisy ONT 10x, and 4 real public datasets.
 - **Short-read splicing (20% of junctions held out as novel):**
 
-| Metric | VERNIER v0.4.1 | `STAR` |
+| Metric | VERNIER v0.4.2 | `STAR` |
 |---|---:|---:|
 | Annotated splice precision / F1 | 99.85% / 88.33% | — / 84.09% |
 | Novel splice precision / F1 | 99.30% / 75.10% | — / 58.67% |

@@ -446,7 +446,7 @@ struct QuantResult {
     std::vector<float> obs_p_cell;
     std::vector<uint8_t> obs_is_cell;
 
-    CSRMatrix X_tot, X_spl, X_uns, X_amb, X_iso;
+    CSRMatrix X_tot, X_spl, X_uns, X_amb, X_iso, X_internal;
     double quant_sec = 0.0;
     double umi_m_eff = 0.0;
     int64_t n_cells_called = 0;

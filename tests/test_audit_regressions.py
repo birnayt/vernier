@@ -1175,3 +1175,140 @@ def test_whitelist_unique_1edit_parity_native_and_python(tmp_path: Path):
             b_g1 = float(ad[[cb], ["G1"]].X[0, 0])
             assert b_g1 == pytest.approx(exp_b_g1, abs=1e-6), f"{label}/{api_name}: B:G1 expected {exp_b_g1}, got {b_g1}"
 
+def test_v042_dead_cycle1_n_and_5p_v1_fragmented_r2_chemistry(tmp_path):
+    """Verify conditional non-N agreement & squared Cohen's kappa window ranking preserve cycle-1 (pos 0) under heavy tile-1 'N's and prevent false combinatorial splitting on 28-bp 10x 5' v1 reads with fragmented R2."""
+    fa, gtf, c1, c2 = _make_mini_genome(tmp_path)
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    rng = random.Random(9036)
+    g1_tx = c1[400:550] + c1[950:1150] + c1[1550:1750]
+    g2_tx = c2[300:500] + c2[900:1150]
+    cbs = ["".join("ACGT"[rng.randrange(4)] for _ in range(16)) for _ in range(40)]
+
+    r1_a, r2_a = [], []
+    for i in range(4500):
+        cb = cbs[i % 40]
+        if i < 2000:
+            cb = "N" + cb[1:]
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+        tx = g1_tx if i % 2 == 0 else g2_tx
+        off = rng.randrange(0, len(tx) - 90)
+        r1_a.append(f"@n{i}\n{cb}{umi}\n+\n{'I'*26}\n")
+        r2_a.append(f"@n{i}\n{tx[off:off+90]}\n+\n{'I'*90}\n")
+    p1a, p2a = tmp_path / "dead_c1_1.fq", tmp_path / "dead_c1_2.fq"
+    p1a.write_text("".join(r1_a)); p2a.write_text("".join(r2_a))
+    sp_a = v.detect_chemistry([p1a, p2a])
+    assert sp_a.mode == "standard_droplet" and sp_a.cb_spans == [(0, 16)] and sp_a.umi_span == (16, 26), f"Dropped pos 0: {sp_a.to_dict()}"
+
+    cbs200 = ["".join("ACGT"[rng.randrange(4)] for _ in range(16)) for _ in range(200)]
+    r1_b, r2_b = [], []
+    for i in range(3200):
+        cb = cbs200[i % 200]
+        umi = "".join("ACGT"[rng.randrange(4)] for _ in range(10))
+        tail2 = "TT" if rng.random() < 0.68 else "".join("ACGT"[rng.randrange(4)] for _ in range(2))
+        tx = g1_tx if i % 2 == 0 else g2_tx
+        n_dup = 2 if (i % 3 == 0) else 1
+        for dup in range(n_dup):
+            off = rng.randrange(0, len(tx) - 90)
+            r1_b.append(f"@f{i}_{dup}\n{cb}{umi}{tail2}\n+\n{'I'*28}\n")
+            r2_b.append(f"@f{i}_{dup}\n{tx[off:off+90]}\n+\n{'I'*90}\n")
+    p1b, p2b = tmp_path / "fivep_v1_1.fq", tmp_path / "fivep_v1_2.fq"
+    p1b.write_text("".join(r1_b)); p2b.write_text("".join(r2_b))
+    sp_b = v.detect_chemistry([p1b, p2b])
+    assert sp_b.mode == "standard_droplet" and sp_b.cb_spans == [(0, 16)] and sp_b.umi_span == (16, 26), f"False combinatorial on 5' v1: {sp_b.to_dict()}"
+
+
+def test_v042_smartseq3_dual_read_class_detection_dedup_and_isoforms(tmp_path):
+    """Verify zero-flag Smart-seq3 / Smart-seq3xpress auto-detection with realistic RC mates across low/high tagged fractions (no strand cliff!), multi-well plates with internal-only/100%-UMI-only wells, swapped mates, single-end, and zero false positives on Smart-seq2."""
+    fa, gtf, c1, c2 = _make_mini_genome(tmp_path)
+    v = Vernier.from_reference(fa, gtf, n_threads=4)
+    rng = random.Random(3333)
+    rc_tbl = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+    rc = lambda s: s.translate(rc_tbl)[::-1]
+    g1_tx = c1[400:550] + c1[950:1150] + c1[1550:1750]
+    g2_tx = c2[300:500] + c2[900:1150]
+    tag = "ATTGCGCAATG"
+    spacer = "GGG"
+
+    def make_ss3_well(prefix, n_g1_mol, n_g2_mol, n_int_g1, n_int_g2):
+        r1_l, r2_l = [], []
+        n_tag, n_int = 0, 0
+        for mol_i in range(n_g1_mol):
+            umi = "".join("ACGT"[rng.randrange(4)] for _ in range(8))
+            for dup in range(4):
+                t_use = ("G" + tag[1:]) if (dup == 3 and mol_i % 4 == 0) else tag
+                off = rng.randrange(0, 60)
+                s1 = t_use + umi + spacer + g1_tx[off : off + 80]
+                s2 = rc(g1_tx[off + 20 : off + 110])
+                r1_l.append(f"@u1_{mol_i}_{dup}\n{s1}\n+\n{'I'*len(s1)}\n")
+                r2_l.append(f"@u1_{mol_i}_{dup}\n{s2}\n+\n{'I'*len(s2)}\n")
+                n_tag += 1
+        for mol_i in range(n_g2_mol):
+            umi = "".join("ACGT"[rng.randrange(4)] for _ in range(8))
+            for dup in range(3):
+                off = rng.randrange(0, 60)
+                s1 = tag + umi + spacer + g2_tx[off : off + 80]
+                s2 = rc(g2_tx[off + 20 : off + 110])
+                r1_l.append(f"@u2_{mol_i}_{dup}\n{s1}\n+\n{'I'*len(s1)}\n")
+                r2_l.append(f"@u2_{mol_i}_{dup}\n{s2}\n+\n{'I'*len(s2)}\n")
+                n_tag += 1
+        for i in range(n_int_g1 + n_int_g2):
+            tx = g1_tx if i < n_int_g1 else g2_tx
+            off = rng.randrange(80, len(tx) - 120)
+            fwd = (i % 2 == 0)
+            s1 = tx[off : off + 90] if fwd else rc(tx[off + 20 : off + 110])
+            s2 = rc(tx[off + 20 : off + 110]) if fwd else tx[off : off + 90]
+            r1_l.append(f"@int_{i}\n{s1}\n+\n{'I'*len(s1)}\n")
+            r2_l.append(f"@int_{i}\n{s2}\n+\n{'I'*len(s2)}\n")
+            n_int += 1
+        p1, p2 = tmp_path / f"{prefix}_R1.fq", tmp_path / f"{prefix}_R2.fq"
+        p1.write_text("".join(r1_l)); p2.write_text("".join(r2_l))
+        return p1, p2, n_tag, n_int
+
+    p1, p2, n_tag, n_int = make_ss3_well("cellA", 40, 20, 300, 200)
+    sp = v.detect_chemistry([p1, p2])
+    assert sp.mode == "smartseq3_umi" and sp.cdna_stream == 0 and sp.umi_len == 8 and sp.anchor_seq == f"{tag}|{spacer}", sp.to_dict()
+    sp_sw = v.detect_chemistry([p2, p1])
+    assert sp_sw.mode == "smartseq3_umi" and sp_sw.cdna_stream == 1 and sp_sw.umi_len == 8 and sp_sw.anchor_seq == f"{tag}|{spacer}", sp_sw.to_dict()
+
+    sam_p = tmp_path / "ss3.sam"
+    ad = v.map_and_quantify([p1, p2], compute_isoforms=True, out_sam=sam_p)
+    st = ad.uns["vernier_mapping_stats"]
+    assert st["n_umi_reads"] == n_tag and st["n_internal_reads"] == n_int, st
+    g_map = {str(g): idx for idx, g in enumerate(ad.var_names)}
+    assert 35.0 <= float(ad.X[0, g_map["G1"]]) <= 45.0 and 16.0 <= float(ad.X[0, g_map["G2"]]) <= 24.0
+    assert float(ad.layers["internal_reads"][0, g_map["G1"]]) >= 580.0
+    assert float(ad.layers["internal_reads"][0, g_map["G2"]]) >= 380.0
+    assert float(ad.uns["vernier_isoform_matrix"].sum()) > float(ad.X.sum()) + 900.0
+    sam_lines = [l for l in sam_p.read_text().splitlines() if not l.startswith("@")]
+    assert len(sam_lines) > 1300 and any("UB:Z:" in l for l in sam_lines)
+
+    # High-tagged well (f = 78% tagged, realistic RC mates) -> ZERO strand cliff / internal halving!
+    p1h, p2h, _, _ = make_ss3_well("cellHi", 120, 60, 120, 80)
+    ad_hi = v.map_and_quantify([p1h, p2h], compute_isoforms=True)
+    assert 110.0 <= float(ad_hi.X[0, g_map["G1"]]) <= 130.0
+    assert float(ad_hi.layers["internal_reads"][0, g_map["G1"]]) >= 230.0
+    assert float(ad_hi.layers["internal_reads"][0, g_map["G2"]]) >= 150.0
+
+    # 3-well plate: Well #1 internal-only, Well #2 mixed, Well #3 100% UMI-only (Blocker 3!)
+    p1_int, p2_int, _, _ = make_ss3_well("w1_intonly", 0, 0, 2500, 1700)
+    p1_umi, p2_umi, _, _ = make_ss3_well("w3_umionly", 50, 30, 0, 0)
+    sp_2w = v.detect_chemistry([[p1_int, p1_umi], [p2_int, p2_umi]])
+    assert sp_2w.mode == "smartseq3_umi" and sp_2w.umi_len == 8, f"2-well [INT4200, UMI] failed: {sp_2w.to_dict()}"
+    ad_plate = v.map_and_quantify([[p1_int, p1, p1_umi], [p2_int, p2, p2_umi]])
+    assert ad_plate.uns["vernier_chemistry"]["mode"] == "smartseq3_umi"
+    assert ad_plate.n_obs == 3
+    obs_idx = {str(o): i for i, o in enumerate(ad_plate.obs_names)}
+    assert float(ad_plate.X[obs_idx["w1_intonly_R1"]].sum()) == 0.0
+    assert float(ad_plate.layers["internal_reads"][obs_idx["w1_intonly_R1"]].sum()) >= 650.0
+    assert 72.0 <= float(ad_plate.X[obs_idx["w3_umionly_R1"]].sum()) <= 88.0
+
+    # Single-end Smart-seq3 + 100% UMI-only detection + Smart-seq2 negative control
+    sp_se = v.detect_chemistry([p1h])
+    assert sp_se.mode == "smartseq3_umi" and sp_se.umi_len == 8 and sp_se.anchor_seq == f"{tag}|{spacer}"
+    ad_se = v.map_and_quantify([p1h], compute_isoforms=True)
+    assert 110.0 <= float(ad_se.X[0, g_map["G1"]]) <= 130.0 and float(ad_se.layers["internal_reads"][0, g_map["G1"]]) >= 110.0
+
+    sp_100 = v.detect_chemistry([p1_umi, p2_umi])
+    assert sp_100.mode == "smartseq3_umi" and sp_100.umi_len == 8
+    sp_s2 = v.detect_chemistry([p1_int, p2_int])
+    assert sp_s2.mode == "paired_no_cb", f"Smart-seq2 misclassified: {sp_s2.to_dict()}"

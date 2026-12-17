@@ -19,6 +19,12 @@ All notable changes to VERNIER. Numbers come from the README, release notes, and
 | UMI error: inDrop L = 6, N = 1500 / Drop-seq L = 8, N = 8000 | −59.1% / −40.4% | −59.1% / −40.4% | **−1.72% / −0.65%** | 5-seed mean |
 | Max splice-layer error | — | 1.53e-5 (v0.3.1) | **1.65e-9** | |
 
+## v0.4.2 (2026-12-17)
+
+- Whitelist 1-edit barcode rescue now requires a unique neighbor (`matches == 1`) instead of taking the first match across native packed, native string, and Python paths (#1, @Ruheng-W).
+- Added conditional non-N agreement and squared Cohen's kappa with symmetric cross-fit for blind chemistry detection (fixing dead-cycle-1 N and 28-bp 10x 5' v1 layouts; 76/76 real detections exact).
+- Added zero-flag Smart-seq3 / Smart-seq3xpress dual-read-class auto-detection and native C++20 quantification (5'-UMI reads deduplicated in `adata.X`; untagged internal reads in `adata.layers['internal_reads']` and combined in isoform matrix).
+
 ## v0.4.1 (2026-12-17)
 
 - 2.9x–3.8x CPU inner-loop speedup (PBMC 2M plain 13.77 s -> 4.76 s / 420,602 pairs/s on 32T, 1.68x faster than STARsolo; PBMC 20M gz 150.52 s -> 48.95 s; real ONT 15k 3.11 s -> 0.82 s) via runtime-dispatched AVX2/FMA/BMI2 kernels with scalar fallback, SWAR overhang/microexon scans, flat `ChainArena`, and 32-shard parallel accumulation. 100% VER4/VER3 index-compatible, 6.60 GB peak RAM.

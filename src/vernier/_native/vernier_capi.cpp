@@ -889,6 +889,123 @@ const char* vernier_align_fastq(
     } catch (const std::exception& e) { return set_err(vh, e.what()); }
 }
 
+
+static inline std::vector<std::string> split_keep_empty(const std::string& s, char delim) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (true) {
+        size_t p = s.find(delim, start);
+        if (p == std::string::npos) { out.push_back(s.substr(start)); break; }
+        out.push_back(s.substr(start, p - start));
+        start = p + 1;
+    }
+    return out;
+}
+
+static inline bool match_ss3_prefix(
+    const std::string& s,
+    const std::string& tag,
+    int umi_len,
+    const std::string& spacer
+) {
+    const size_t tl = tag.size(), sl = spacer.size();
+    const size_t min_tot = tl + static_cast<size_t>(umi_len) + sl + 20;
+    if (tl < 4 || umi_len <= 0 || s.size() < min_tot) return false;
+    int mm_t = 0;
+    for (size_t i = 0; i < tl; ++i) {
+        if (s[i] != tag[i] && ++mm_t > 1) return false;
+    }
+    const int max_mm_s = (sl >= 3) ? 1 : 0;
+    int mm_s = 0;
+    const size_t sp_off = tl + static_cast<size_t>(umi_len);
+    for (size_t i = 0; i < sl; ++i) {
+        if (s[sp_off + i] != spacer[i] && ++mm_s > max_mm_s) return false;
+    }
+    return true;
+}
+
+static inline void merge_ss3_quant_results(
+    QuantResult& qr_umi,
+    const QuantResult& qr_int,
+    const QuantResult* qr_iso_full,
+    uint32_t n_genes,
+    uint32_t n_txs
+) {
+    std::vector<std::string> all_obs = qr_umi.obs_names;
+    std::unordered_set<std::string> seen(all_obs.begin(), all_obs.end());
+    for (const auto& s : qr_int.obs_names) {
+        if (seen.insert(s).second) all_obs.push_back(s);
+    }
+    std::sort(all_obs.begin(), all_obs.end());
+    std::unordered_map<std::string, uint32_t> u_map, i_map, f_map;
+    for (uint32_t i = 0; i < qr_umi.obs_names.size(); ++i) u_map[qr_umi.obs_names[i]] = i;
+    for (uint32_t i = 0; i < qr_int.obs_names.size(); ++i) i_map[qr_int.obs_names[i]] = i;
+    if (qr_iso_full) {
+        for (uint32_t i = 0; i < qr_iso_full->obs_names.size(); ++i) f_map[qr_iso_full->obs_names[i]] = i;
+    }
+
+    auto reindex_csr = [&](const CSRMatrix& src, const std::unordered_map<std::string, uint32_t>& rmap, uint32_t nc) -> CSRMatrix {
+        CSRMatrix out;
+        out.n_rows = static_cast<uint32_t>(all_obs.size());
+        out.n_cols = nc;
+        out.indptr.assign(all_obs.size() + 1, 0);
+        for (size_t r = 0; r < all_obs.size(); ++r) {
+            auto it = rmap.find(all_obs[r]);
+            if (it != rmap.end() && it->second < src.n_rows) {
+                int64_t a = src.indptr[it->second], b = src.indptr[it->second + 1];
+                for (int64_t k = a; k < b; ++k) {
+                    out.indices.push_back(src.indices[k]);
+                    out.data.push_back(src.data[k]);
+                }
+            }
+            out.indptr[r + 1] = static_cast<int64_t>(out.data.size());
+        }
+        return out;
+    };
+
+    QuantResult merged;
+    merged.obs_names = all_obs;
+    merged.obs_reads.assign(all_obs.size(), 0);
+    merged.obs_umis.assign(all_obs.size(), 0.0f);
+    merged.obs_genes.assign(all_obs.size(), 0);
+    merged.obs_pep.assign(all_obs.size(), 0.0f);
+    merged.obs_p_cell.assign(all_obs.size(), 1.0f);
+    merged.obs_is_cell.assign(all_obs.size(), 1);
+    for (size_t r = 0; r < all_obs.size(); ++r) {
+        auto iu = u_map.find(all_obs[r]);
+        auto ii = i_map.find(all_obs[r]);
+        if (iu != u_map.end()) {
+            merged.obs_reads[r] += qr_umi.obs_reads[iu->second];
+            merged.obs_umis[r] = qr_umi.obs_umis[iu->second];
+            merged.obs_genes[r] = qr_umi.obs_genes[iu->second];
+            merged.obs_pep[r] = qr_umi.obs_pep[iu->second];
+            merged.obs_p_cell[r] = qr_umi.obs_p_cell[iu->second];
+            merged.obs_is_cell[r] = qr_umi.obs_is_cell[iu->second];
+        }
+        if (ii != i_map.end()) {
+            merged.obs_reads[r] += qr_int.obs_reads[ii->second];
+        }
+    }
+    merged.X_tot = reindex_csr(qr_umi.X_tot, u_map, n_genes);
+    merged.X_spl = reindex_csr(qr_umi.X_spl, u_map, n_genes);
+    merged.X_uns = reindex_csr(qr_umi.X_uns, u_map, n_genes);
+    merged.X_amb = reindex_csr(qr_umi.X_amb, u_map, n_genes);
+    merged.X_internal = reindex_csr(qr_int.X_tot, i_map, n_genes);
+    if (qr_iso_full) {
+        merged.X_iso = reindex_csr(qr_iso_full->X_iso, f_map, n_txs);
+    } else {
+        merged.X_iso.n_rows = static_cast<uint32_t>(all_obs.size());
+        merged.X_iso.n_cols = n_txs;
+        merged.X_iso.indptr.assign(all_obs.size() + 1, 0);
+    }
+    merged.n_cells_called = static_cast<int64_t>(all_obs.size());
+    merged.quant_sec = qr_umi.quant_sec + qr_int.quant_sec + (qr_iso_full ? qr_iso_full->quant_sec : 0.0);
+    merged.umi_m_eff = qr_umi.umi_m_eff;
+    merged.n_oversaturated_entries = qr_umi.n_oversaturated_entries;
+    merged.used_disk_spill = qr_umi.used_disk_spill || qr_int.used_disk_spill;
+    qr_umi = std::move(merged);
+}
+
 const char* vernier_map_and_quantify_paired(
     void* h,
     const char* r1_list_semi,
@@ -916,12 +1033,21 @@ const char* vernier_map_and_quantify_paired(
 
         std::string anchor_spec = anchor_spec_cstr ? anchor_spec_cstr : "";
         bool is_smartseq = (anchor_spec == "__PAIRED_NO_CB__");
+        bool is_ss3 = false;
+        std::string ss3_tag, ss3_spacer;
+        int ss3_umi_len = 0, ss3_tag_stream = 0;
         std::string stag_anc;
         int stag_l_trim = 0, stag_l_cb = 0, stag_r_trim = 0, stag_r_cb = 0, stag_umi = 0;
         bool is_stagger = false;
         if (!anchor_spec.empty() && !is_smartseq) {
-            auto parts = split_str(anchor_spec, ':');
-            if (parts.size() == 6) {
+            auto parts = split_keep_empty(anchor_spec, ':');
+            if (parts.size() == 5 && parts[0] == "__SS3__") {
+                is_ss3 = true;
+                ss3_tag = parts[1];
+                ss3_umi_len = std::stoi(parts[2]);
+                ss3_spacer = parts[3];
+                ss3_tag_stream = std::stoi(parts[4]);
+            } else if (parts.size() == 6) {
                 stag_anc = parts[0];
                 stag_l_trim = std::stoi(parts[1]); stag_l_cb = std::stoi(parts[2]);
                 stag_r_trim = std::stoi(parts[3]); stag_r_cb = std::stoi(parts[4]);
@@ -961,6 +1087,8 @@ const char* vernier_map_and_quantify_paired(
         struct PairRecMeta {
             uint64_t id_off, cb_off, umi_off, cdna_off;
             uint32_t id_len, cb_len, umi_len, cdna_len;
+            uint8_t is_internal = 0;
+            int8_t read_strand = 99;
         };
         struct PairBatch {
             std::vector<char> data;
@@ -984,12 +1112,13 @@ const char* vernier_map_and_quantify_paired(
 
         uint64_t total_reads = 0, mapped_reads = 0, gene_assigned = 0;
         uint64_t n_spliced = 0, n_unspliced = 0, n_ambig = 0;
+        uint64_t n_umi_reads = 0, n_internal_reads = 0;
         size_t fi = 0;
         std::unique_ptr<GzFastqReader> f1, f2;
         std::string cur_cell_label;
-        const bool need_tech_q = (!is_smartseq && (is_stagger ? stag_umi > 0 : umi_span.second > umi_span.first));
-        const bool need_q1 = need_tech_q && (cb_stream == 0);
-        const bool need_q2 = need_tech_q && (cb_stream != 0);
+        const bool need_tech_q = is_ss3 || (!is_smartseq && (is_stagger ? stag_umi > 0 : umi_span.second > umi_span.first));
+        const bool need_q1 = is_ss3 ? (ss3_tag_stream == 0) : (need_tech_q && (cb_stream == 0));
+        const bool need_q2 = is_ss3 ? (ss3_tag_stream != 0) : (need_tech_q && (cb_stream != 0));
 
         auto fill_next = [&](PairBatch& dst, MinHashPilot* mhp_ptr) {
             dst.clear();
@@ -1003,7 +1132,7 @@ const char* vernier_map_and_quantify_paired(
                 }
                 if (!f1) break;
                 bool ok1 = f1->next_read_fast(write_sam, need_q1, id1, s1, q1);
-                bool ok2 = f2->next_read_fast(write_sam && is_smartseq, need_q2, id2, s2, q2);
+                bool ok2 = f2->next_read_fast(write_sam && (is_smartseq || is_ss3), need_q2, id2, s2, q2);
                 if (ok1 != ok2) {
                     throw std::runtime_error("Paired FASTQ record count mismatch (R1/R2 desync or truncated mate)");
                 }
@@ -1012,7 +1141,56 @@ const char* vernier_map_and_quantify_paired(
                     continue;
                 }
                 total_reads++;
-                if (is_smartseq) {
+                if (is_ss3) {
+                    const std::string& t_s = (ss3_tag_stream == 0) ? s1 : s2;
+                    const std::string& t_q = (ss3_tag_stream == 0) ? q1 : q2;
+                    const std::string& m_s = (ss3_tag_stream == 0) ? s2 : s1;
+                    if (mhp_ptr && m_s.size() >= 20) mhp_ptr->consider(m_s);
+                    const std::string t_id = (ss3_tag_stream == 0) ? (id1 + "/1") : (id2 + "/2");
+                    const std::string m_id = (ss3_tag_stream == 0) ? (id2 + "/2") : (id1 + "/1");
+                    const int8_t tag_st = (protocol_strand == 0) ? 0 : ((protocol_strand == -1) ? -1 : 1);
+                    const int8_t mate_st = static_cast<int8_t>(-tag_st);
+                    if (match_ss3_prefix(t_s, ss3_tag, ss3_umi_len, ss3_spacer)) {
+                        umi_tmp.assign(t_s, ss3_tag.size(), ss3_umi_len);
+                        umiq_tmp.clear();
+                        if (ss3_tag.size() + ss3_umi_len <= t_q.size()) umiq_tmp.assign(t_q, ss3_tag.size(), ss3_umi_len);
+                        if (umi_is_valid(umi_tmp, umiq_tmp)) {
+                            size_t trim = ss3_tag.size() + static_cast<size_t>(ss3_umi_len) + ss3_spacer.size();
+                            size_t tlen = (t_s.size() > trim) ? (t_s.size() - trim) : 0;
+                            if (tlen >= 20) {
+                                uint64_t io = write_sam ? dst.append(t_id.data(), t_id.size()) : 0;
+                                uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
+                                uint64_t uo = dst.append(umi_tmp.data(), umi_tmp.size());
+                                uint64_t so = dst.append(t_s.data() + trim, tlen);
+                                dst.recs.push_back({io, co, uo, so, write_sam ? uint32_t(t_id.size()) : 0U, uint32_t(cur_cell_label.size()), uint32_t(umi_tmp.size()), uint32_t(tlen), 0, tag_st});
+                            }
+                            if (m_s.size() >= 20) {
+                                uint64_t io = write_sam ? dst.append(m_id.data(), m_id.size()) : 0;
+                                uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
+                                uint64_t uo = dst.append(umi_tmp.data(), umi_tmp.size());
+                                uint64_t so = dst.append(m_s.data(), m_s.size());
+                                dst.recs.push_back({io, co, uo, so, write_sam ? uint32_t(m_id.size()) : 0U, uint32_t(cur_cell_label.size()), uint32_t(umi_tmp.size()), uint32_t(m_s.size()), 0, mate_st});
+                            }
+                            n_umi_reads++;
+                        }
+                    } else {
+                        if (s1.size() >= 20) {
+                            std::string id1_1 = id1 + "/1";
+                            uint64_t io = write_sam ? dst.append(id1_1.data(), id1_1.size()) : 0;
+                            uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
+                            uint64_t so = dst.append(s1.data(), s1.size());
+                            dst.recs.push_back({io, co, 0, so, write_sam ? uint32_t(id1_1.size()) : 0U, uint32_t(cur_cell_label.size()), 0U, uint32_t(s1.size()), 1, 0});
+                        }
+                        if (s2.size() >= 20) {
+                            std::string id2_2 = id2 + "/2";
+                            uint64_t io = write_sam ? dst.append(id2_2.data(), id2_2.size()) : 0;
+                            uint64_t co = dst.append(cur_cell_label.data(), cur_cell_label.size());
+                            uint64_t so = dst.append(s2.data(), s2.size());
+                            dst.recs.push_back({io, co, 0, so, write_sam ? uint32_t(id2_2.size()) : 0U, uint32_t(cur_cell_label.size()), 0U, uint32_t(s2.size()), 1, 0});
+                        }
+                        n_internal_reads++;
+                    }
+                } else if (is_smartseq) {
                     if (mhp_ptr && s1.size() >= 20) mhp_ptr->consider(s1);
                     if (s1.size() >= 20) {
                         uint64_t io = write_sam ? dst.append((id1 + "/1").data(), id1.size() + 2) : 0;
@@ -1085,7 +1263,7 @@ const char* vernier_map_and_quantify_paired(
         if (any_stream) {
             fill_next(cur_batch, &mhp);
         } else {
-            const auto& cdna_paths = is_smartseq ? r1_paths : ((cb_stream == 0) ? r2_paths : r1_paths);
+            const auto& cdna_paths = is_ss3 ? ((ss3_tag_stream == 0) ? r2_paths : r1_paths) : (is_smartseq ? r1_paths : ((cb_stream == 0) ? r2_paths : r1_paths));
             uint64_t seen = 0;
             std::string pid, ps, pq;
             for (const auto& cp_path : cdna_paths) {
@@ -1105,8 +1283,12 @@ const char* vernier_map_and_quantify_paired(
         if (!any_stream) fill_next(cur_batch, nullptr);
 
         // Stream directly into bounded-RAM 32-shard MolAccumulator after each batch
-        MolAccumulator mol_acc;
+        MolAccumulator mol_acc, internal_acc, full_iso_acc;
         mol_acc.single_gene_eq_id.assign(idx.gtf.genes.size(), UINT32_MAX);
+        if (is_ss3) {
+            internal_acc.single_gene_eq_id.assign(idx.gtf.genes.size(), UINT32_MAX);
+            if (compute_isoforms) full_iso_acc.single_gene_eq_id.assign(idx.gtf.genes.size(), UINT32_MAX);
+        }
         for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) mol_acc.cb_counts_sh[sh].reserve(4096);
         struct BatchHit {
             uint32_t rec_idx;
@@ -1150,7 +1332,8 @@ const char* vernier_map_and_quantify_paired(
                 for (size_t i = 0; i < nrec; ++i) {
                     const auto& rec = batch.recs[i];
                     seq_tmp.assign(bdata + rec.cdna_off, rec.cdna_len);
-                    auto r = align_read_fast(seq_tmp, idx, cal.sm, cal.inferred_strand);
+                    int8_t eff_st = (rec.read_strand == 99) ? cal.inferred_strand : rec.read_strand;
+                    auto r = align_read_fast(seq_tmp, idx, cal.sm, eff_st);
                     apply_null_gate(seq_tmp, r, idx, cal, fnv1a_hash(seq_tmp));
                     if (!r.mapped) continue;
                     bm++;
@@ -1205,6 +1388,34 @@ const char* vernier_map_and_quantify_paired(
             }
             mapped_reads += bm; gene_assigned += bg; n_spliced += bs; n_unspliced += bu; n_ambig += ba;
             for (uint32_t sh = 0; sh < MolAccumulator::N_SHARDS; ++sh) stage_shards[sh].clear();
+            if (__builtin_expect(is_ss3, 0)) {
+                std::vector<uint32_t> tmp_g, tmp_t;
+                std::vector<uint8_t> tmp_gm, tmp_gw;
+                for (int t_i = 0; t_i < nt; ++t_i) {
+                    auto& ar = tls_b[t_i];
+                    for (const auto& bh : ar.hits) {
+                        const auto& rec = batch.recs[bh.rec_idx];
+                        std::string cb_s(bdata + rec.cb_off, rec.cb_len);
+                        std::string umi_s(bdata + rec.umi_off, rec.umi_len);
+                        tmp_g.assign(ar.g_buf.begin() + bh.g_off, ar.g_buf.begin() + bh.g_off + bh.g_len);
+                        tmp_gm.assign(ar.gm_buf.begin() + bh.g_off, ar.gm_buf.begin() + bh.g_off + bh.g_len);
+                        tmp_gw.assign(ar.gw_buf.begin() + bh.g_off, ar.gw_buf.begin() + bh.g_off + bh.g_len);
+                        if (compute_isoforms && bh.t_len > 0) tmp_t.assign(ar.t_buf.begin() + bh.t_off, ar.t_buf.begin() + bh.t_off + bh.t_len);
+                        else tmp_t.clear();
+                        if (rec.is_internal) {
+                            internal_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw);
+                            if (compute_isoforms) full_iso_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw);
+                        } else {
+                            mol_acc.add(cb_s, umi_s, tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw);
+                            if (compute_isoforms) full_iso_acc.add(cb_s, "", tmp_g, tmp_t, bh.status, bh.pep, &tmp_gm, &tmp_gw);
+                        }
+                    }
+                    ar.hits.clear(); ar.g_buf.clear(); ar.gm_buf.clear(); ar.gw_buf.clear(); ar.t_buf.clear();
+                    if (write_sam && !tls_sam[t_i].empty()) { sam_out << tls_sam[t_i]; tls_sam[t_i].clear(); }
+                }
+                batch.clear();
+                return;
+            }
             for (int t_i = 0; t_i < nt; ++t_i) {
                 auto& ar = tls_b[t_i];
                 for (int b = 0; b < 4; ++b) mol_acc.umi_base_cnt[b] += ar.umi_base_cnt[b];
@@ -1275,12 +1486,21 @@ const char* vernier_map_and_quantify_paired(
 
         tls_b.clear(); tls_b.shrink_to_fit();
         double intern_sec = 0.0;
-        vh->last_qr = run_native_quantification(
-            mol_acc,
-            static_cast<uint32_t>(idx.gtf.genes.size()),
-            static_cast<uint32_t>(idx.gtf.transcripts.size()),
-            true, wl.empty() ? nullptr : &wl, true, nt, compute_isoforms != 0
-        );
+        if (is_ss3) {
+            QuantResult qr_u = run_native_quantification(mol_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), true, nullptr, true, nt, false);
+            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false);
+            QuantResult qr_f;
+            if (compute_isoforms) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true);
+            merge_ss3_quant_results(qr_u, qr_i, compute_isoforms ? &qr_f : nullptr, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()));
+            vh->last_qr = std::move(qr_u);
+        } else {
+            vh->last_qr = run_native_quantification(
+                mol_acc,
+                static_cast<uint32_t>(idx.gtf.genes.size()),
+                static_cast<uint32_t>(idx.gtf.transcripts.size()),
+                true, wl.empty() ? nullptr : &wl, true, nt, compute_isoforms != 0
+            );
+        }
         vh->last_obs_blob.clear();
         for (const auto& s : vh->last_qr.obs_names) { vh->last_obs_blob += s; vh->last_obs_blob.push_back('\n'); }
 
@@ -1291,7 +1511,7 @@ const char* vernier_map_and_quantify_paired(
            << ",\"inferred_strand\":" << int(cal.inferred_strand) << ",\"est_err_rate\":" << cal.est_err_rate
            << ",\"elapsed_sec\":" << map_sec << ",\"quant_sec\":" << (vh->last_qr.quant_sec + intern_sec)
            << ",\"reads_per_sec\":" << (total_reads / std::max(1e-6, map_sec))
-           << ",\"umi_m_eff\":" << vh->last_qr.umi_m_eff << ",\"n_oversaturated_entries\":" << vh->last_qr.n_oversaturated_entries << ",\"used_disk_spill\":" << (vh->last_qr.used_disk_spill ? "true" : "false") << "}";
+           << ",\"umi_m_eff\":" << vh->last_qr.umi_m_eff << ",\"n_oversaturated_entries\":" << vh->last_qr.n_oversaturated_entries << ",\"used_disk_spill\":" << (vh->last_qr.used_disk_spill ? "true" : "false") << ",\"n_umi_reads\":" << n_umi_reads << ",\"n_internal_reads\":" << n_internal_reads << "}";
         vh->last_json = os.str();
         return vh->last_json.c_str();
     } catch (const std::exception& e) { return set_err(vh, e.what()); }
@@ -1325,10 +1545,21 @@ const char* vernier_map_and_quantify_long(
         }
         std::string anchor_seq = anchor_cstr ? anchor_cstr : "";
         std::string term_seq;
-        size_t pipe_p = anchor_seq.find('|');
-        if (pipe_p != std::string::npos) {
-            term_seq = anchor_seq.substr(pipe_p + 1);
-            anchor_seq = anchor_seq.substr(0, pipe_p);
+        bool is_ss3_se = false;
+        if (anchor_seq.rfind("__SS3_SE__:", 0) == 0) {
+            auto sparts = split_keep_empty(anchor_seq, ':');
+            if (sparts.size() == 4) {
+                is_ss3_se = true;
+                anchor_seq = sparts[1];
+                umi_len = std::stoi(sparts[2]);
+                term_seq = sparts[3];
+            }
+        } else {
+            size_t pipe_p = anchor_seq.find('|');
+            if (pipe_p != std::string::npos) {
+                term_seq = anchor_seq.substr(pipe_p + 1);
+                anchor_seq = anchor_seq.substr(0, pipe_p);
+            }
         }
         std::string core_anc = (anchor_seq.size() >= 10) ? anchor_seq.substr(1, 8) : "";
         std::string core_anc2 = (anchor_seq.size() >= 16) ? anchor_seq.substr(anchor_seq.size() - 9, 8) : "";
@@ -1349,7 +1580,7 @@ const char* vernier_map_and_quantify_long(
             return best;
         };
 
-        struct SegRec { std::string cb, umi, cdna; };
+        struct SegRec { std::string cb, umi, cdna; bool is_internal = false; int8_t read_strand = 99; };
         auto extract_segments = [&](const std::string& s, const std::string& q, std::vector<SegRec>& dst, bool& saw_anchor) -> bool {
             bool found_any = false;
             saw_anchor = false;
@@ -1426,7 +1657,8 @@ const char* vernier_map_and_quantify_long(
 
         double t0 = omp_get_wtime();
         uint64_t total_reads = 0, total_segs = 0, mapped_segs = 0, gene_assigned = 0, unanchored_reads = 0;
-        MolAccumulator mol_acc;
+        uint64_t n_umi_reads_se = 0, n_internal_reads_se = 0;
+        MolAccumulator mol_acc, internal_acc, full_iso_acc;
         std::vector<SegRec> batch; batch.reserve(2048);
 
         auto process_batch = [&]() {
@@ -1434,7 +1666,8 @@ const char* vernier_map_and_quantify_long(
             std::vector<AlignmentResult> alns(batch.size());
             #pragma omp parallel for num_threads(nt) schedule(dynamic, 4)
             for (size_t i = 0; i < batch.size(); ++i) {
-                auto r = align_read_fast(batch[i].cdna, idx, cal.sm, cal.inferred_strand);
+                int8_t eff_st = (batch[i].read_strand == 99) ? cal.inferred_strand : batch[i].read_strand;
+                auto r = align_read_fast(batch[i].cdna, idx, cal.sm, eff_st);
                 apply_null_gate(batch[i].cdna, r, idx, cal, fnv1a_hash(batch[i].cdna));
                 alns[i] = std::move(r);
             }
@@ -1446,7 +1679,13 @@ const char* vernier_map_and_quantify_long(
                     mapped_segs++;
                     if (!r.gene_hits.empty()) {
                         gene_assigned++;
-                        mol_acc.add(batch[i].cb, batch[i].umi, r.gene_hits, compute_isoforms ? r.tx_hits : empty_tx, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8);
+                        if (is_ss3_se && batch[i].is_internal) {
+                            internal_acc.add(batch[i].cb, "", r.gene_hits, compute_isoforms ? r.tx_hits : empty_tx, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8);
+                            if (compute_isoforms) full_iso_acc.add(batch[i].cb, "", r.gene_hits, r.tx_hits, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8);
+                        } else {
+                            mol_acc.add(batch[i].cb, batch[i].umi, r.gene_hits, compute_isoforms ? r.tx_hits : empty_tx, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8);
+                            if (is_ss3_se && compute_isoforms) full_iso_acc.add(batch[i].cb, "", r.gene_hits, r.tx_hits, r.splice_status, static_cast<float>(r.pep), &r.gene_splice_mask, &r.gene_weight_q8);
+                        }
                     }
                 }
             }
@@ -1465,8 +1704,22 @@ const char* vernier_map_and_quantify_long(
                     bool saw_anchor = false;
                     bool found_any = extract_segments(s, q, batch, saw_anchor);
                     if (!found_any && !saw_anchor) unanchored_reads++;
+                } else if (is_ss3_se) {
+                    const int8_t tag_st = (protocol_strand == 0) ? 0 : ((protocol_strand == -1) ? -1 : 1);
+                    if (match_ss3_prefix(s, anchor_seq, umi_len, term_seq)) {
+                        std::string umi = s.substr(anchor_seq.size(), umi_len);
+                        std::string umi_q = (anchor_seq.size() + umi_len <= q.size()) ? q.substr(anchor_seq.size(), umi_len) : "";
+                        if (umi_is_valid(umi, umi_q)) {
+                            std::string trimmed = s.substr(anchor_seq.size() + static_cast<size_t>(umi_len) + term_seq.size());
+                            if (trimmed.size() >= 20) batch.push_back({cell_label, std::move(umi), std::move(trimmed), false, tag_st});
+                            n_umi_reads_se++;
+                        }
+                    } else if (s.size() >= 20) {
+                        batch.push_back({cell_label, "", s, true, 0});
+                        n_internal_reads_se++;
+                    }
                 } else if (s.size() >= 20) {
-                    batch.push_back({cell_label, "", s});
+                    batch.push_back({cell_label, "", s, false, 99});
                 }
                 if (batch.size() >= 2048) process_batch();
                 if (max_reads > 0 && total_reads >= max_reads) { done = true; break; }
@@ -1475,19 +1728,28 @@ const char* vernier_map_and_quantify_long(
         process_batch();
         double map_sec = omp_get_wtime() - t0;
 
-        vh->last_qr = run_native_quantification(
-            mol_acc,
-            static_cast<uint32_t>(idx.gtf.genes.size()),
-            static_cast<uint32_t>(idx.gtf.transcripts.size()),
-            true, wl.empty() ? nullptr : &wl, true, nt, compute_isoforms != 0
-        );
+        if (is_ss3_se) {
+            QuantResult qr_u = run_native_quantification(mol_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), true, nullptr, true, nt, false);
+            QuantResult qr_i = run_native_quantification(internal_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, false);
+            QuantResult qr_f;
+            if (compute_isoforms) qr_f = run_native_quantification(full_iso_acc, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()), false, nullptr, false, nt, true);
+            merge_ss3_quant_results(qr_u, qr_i, compute_isoforms ? &qr_f : nullptr, static_cast<uint32_t>(idx.gtf.genes.size()), static_cast<uint32_t>(idx.gtf.transcripts.size()));
+            vh->last_qr = std::move(qr_u);
+        } else {
+            vh->last_qr = run_native_quantification(
+                mol_acc,
+                static_cast<uint32_t>(idx.gtf.genes.size()),
+                static_cast<uint32_t>(idx.gtf.transcripts.size()),
+                true, wl.empty() ? nullptr : &wl, true, nt, compute_isoforms != 0
+            );
+        }
         vh->last_obs_blob.clear();
         for (const auto& s : vh->last_qr.obs_names) { vh->last_obs_blob += s; vh->last_obs_blob.push_back('\n'); }
 
         std::ostringstream os;
         os << "{\"total_reads\":" << total_reads << ",\"total_segments\":" << total_segs
            << ",\"mapped_segments\":" << mapped_segs << ",\"gene_assigned\":" << gene_assigned
-           << ",\"unanchored_reads\":" << unanchored_reads
+           << ",\"unanchored_reads\":" << unanchored_reads << ",\"n_umi_reads\":" << n_umi_reads_se << ",\"n_internal_reads\":" << n_internal_reads_se
            << ",\"inferred_strand\":" << int(cal.inferred_strand) << ",\"est_err_rate\":" << cal.est_err_rate
            << ",\"elapsed_sec\":" << map_sec << ",\"quant_sec\":" << vh->last_qr.quant_sec
            << ",\"umi_m_eff\":" << vh->last_qr.umi_m_eff
@@ -1531,6 +1793,7 @@ void vernier_get_quant_csr(
     else if (which == 2) m = &vh->last_qr.X_uns;
     else if (which == 3) m = &vh->last_qr.X_amb;
     else if (which == 4) m = &vh->last_qr.X_iso;
+    else if (which == 5) m = &vh->last_qr.X_internal;
     *n_rows_out = m->n_rows; *n_cols_out = m->n_cols; *nnz_out = m->data.size();
     *indptr_out = m->indptr.data(); *indices_out = m->indices.data(); *data_out = m->data.data();
 }
@@ -1542,6 +1805,7 @@ void vernier_free_quant_csr(void* h, int which) {
     else if (which == 2) vh->last_qr.X_uns.clear_and_free();
     else if (which == 3) vh->last_qr.X_amb.clear_and_free();
     else if (which == 4) vh->last_qr.X_iso.clear_and_free();
+    else if (which == 5) vh->last_qr.X_internal.clear_and_free();
 }
 
 void vernier_clear_quant(void* h) {

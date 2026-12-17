@@ -55,18 +55,26 @@ def _open_fq(path: str | Path):
     return gzip.open(path, "rt") if str(path).endswith(".gz") else open(path, "r")
 
 
-def _read_fq_sample(path: str | Path, max_reads: int = 15000) -> list[str]:
-    seqs = []
-    with _open_fq(path) as f:
-        while len(seqs) < max_reads:
-            h = f.readline()
-            if not h:
-                break
-            s = f.readline().strip().upper()
-            f.readline()
-            f.readline()
-            if s:
-                seqs.append(s)
+def _read_fq_sample(path: str | Path | Sequence[str | Path], max_reads: int = 15000) -> list[str]:
+    paths = [Path(p) for p in path] if isinstance(path, (list, tuple)) else [Path(path)]
+    if len(paths) > 8:
+        step = len(paths) / 8.0
+        paths = [paths[int(i * step)] for i in range(8)]
+    per_file = max(250, (max_reads + len(paths) - 1) // max(1, len(paths)))
+    seqs: list[str] = []
+    for p in paths:
+        got = 0
+        with _open_fq(p) as f:
+            while got < per_file and len(seqs) < max_reads:
+                h = f.readline()
+                if not h:
+                    break
+                s = f.readline().strip().upper()
+                f.readline()
+                f.readline()
+                if s:
+                    seqs.append(s)
+                    got += 1
     return seqs
 
 
@@ -74,38 +82,55 @@ def _is_clean_read(s: str) -> bool:
     return bool(s) and (s.count("N") * 5 <= len(s))
 
 
-def _read_fq_paired_sample(p0: str | Path, p1: str | Path, max_reads: int = 15000) -> tuple[list[str], list[str], bool]:
-    """Read up to max_reads clean paired pilot sequences, skipping Illumina edge-tile >20% N bursts."""
+def _read_fq_paired_sample(
+    p0: str | Path | Sequence[str | Path],
+    p1: str | Path | Sequence[str | Path],
+    max_reads: int = 15000,
+) -> tuple[list[str], list[str], bool]:
+    """Read up to max_reads clean paired pilot sequences across 1 or more paired FASTQ files,
+    skipping Illumina edge-tile >20% N bursts."""
+    list0 = [Path(p) for p in p0] if isinstance(p0, (list, tuple)) else [Path(p0)]
+    list1 = [Path(p) for p in p1] if isinstance(p1, (list, tuple)) else [Path(p1)]
+    n_pairs_files = min(len(list0), len(list1))
+    idxs = list(range(n_pairs_files))
+    if len(idxs) > 8:
+        step = len(idxs) / 8.0
+        idxs = [idxs[int(i * step)] for i in range(8)]
+    per_file = max(250, (max_reads + len(idxs) - 1) // max(1, len(idxs)))
+
     clean0: list[str] = []
     clean1: list[str] = []
     raw0: list[str] = []
     raw1: list[str] = []
-    scan_limit = max(200000, max_reads * 5)
     scanned = 0
-    with _open_fq(p0) as f0, _open_fq(p1) as f1:
-        while len(clean0) < max_reads and scanned < scan_limit:
-            h0 = f0.readline()
-            h1 = f1.readline()
-            if not h0 or not h1:
-                break
-            s0 = f0.readline().strip().upper()
-            s1 = f1.readline().strip().upper()
-            f0.readline(); f0.readline()
-            f1.readline(); f1.readline()
-            if not s0 or not s1:
-                continue
-            scanned += 1
-            if len(raw0) < max_reads:
-                raw0.append(s0)
-                raw1.append(s1)
-            if _is_clean_read(s0) and _is_clean_read(s1):
-                clean0.append(s0)
-                clean1.append(s1)
+    for fi in idxs:
+        f_clean = 0
+        f_scanned = 0
+        f_cap = max(200000 // max(1, len(idxs)), per_file * 5)
+        with _open_fq(list0[fi]) as f0, _open_fq(list1[fi]) as f1:
+            while f_clean < per_file and len(clean0) < max_reads and f_scanned < f_cap:
+                h0 = f0.readline()
+                h1 = f1.readline()
+                if not h0 or not h1:
+                    break
+                s0 = f0.readline().strip().upper()
+                s1 = f1.readline().strip().upper()
+                f0.readline(); f0.readline()
+                f1.readline(); f1.readline()
+                if not s0 or not s1:
+                    continue
+                scanned += 1
+                f_scanned += 1
+                if len(raw0) < max_reads:
+                    raw0.append(s0)
+                    raw1.append(s1)
+                if _is_clean_read(s0) and _is_clean_read(s1):
+                    clean0.append(s0)
+                    clean1.append(s1)
+                    f_clean += 1
     if len(clean0) >= min(500, len(raw0)):
-        skipped_head = len(clean0) < scanned
-        return clean0, clean1, skipped_head
+        return clean0, clean1, (len(clean0) < scanned)
     return raw0, raw1, False
-
 
 def _pos_entropy_and_cov(seqs: Sequence[str], max_len: int) -> tuple[np.ndarray, np.ndarray]:
     counts = np.zeros((max_len, 4), dtype=np.float64)
@@ -263,15 +288,69 @@ def _cross_locus_agreement(
     anchor_win: int = 8,
     return_stats: bool = False,
 ):
-    """Exact Cross-Locus Pairwise Agreement A^neq_W(t) = P(r_t == r'_t | r_W == r'_W, cDNA(r) != cDNA(r'))."""
+    """Exact Cross-Locus Pairwise Agreement A^neq_W(t) = P(r_t == r'_t | r_W == r'_W, cDNA(r) != cDNA(r'), r_t,r'_t in ACGT).
+
+    Missing bases ('N') are excluded from the conditional denominator rather than imputed as mismatches.
+    Candidate conditioning windows W are ranked by exact squared Cohen's kappa (chance-corrected R^2)
+    sum_{p not in W} (max(0, A_W(p) - p2(p)) / (1 - p2(p)))^2 against each position's marginal collision rate
+    p2(p) = sum_b p_b(p)^2, followed by symmetric cross-fit unbiasing of W.
+    """
     var_pos = [i for i in range(L) if H[i] >= 1.2]
     if len(var_pos) < anchor_win:
         res0 = np.full(L, 0.25)
         return (res0, 0) if return_stats else res0
 
+    p2 = np.full(L, 0.25, dtype=np.float64)
+    valid_rows = [s[:L] for s in cb_seqs if len(s) >= L]
+    full_mat = None
+    if len(valid_rows) == len(cb_seqs) and cb_seqs:
+        full_mat = np.frombuffer("".join(valid_rows).encode("ascii"), dtype=np.uint8).reshape(len(cb_seqs), L)
+        c_a = (full_mat == 65).sum(axis=0).astype(np.float64)
+        c_c = (full_mat == 67).sum(axis=0).astype(np.float64)
+        c_g = (full_mat == 71).sum(axis=0).astype(np.float64)
+        c_t = (full_mat == 84).sum(axis=0).astype(np.float64)
+        tot_b = c_a + c_c + c_g + c_t
+        mask_b = tot_b > 0
+        p2[mask_b] = (c_a[mask_b] ** 2 + c_c[mask_b] ** 2 + c_g[mask_b] ** 2 + c_t[mask_b] ** 2) / (tot_b[mask_b] ** 2)
+    else:
+        for t in range(L):
+            cnt = [0, 0, 0, 0]
+            for s in cb_seqs:
+                if len(s) > t:
+                    b = s[t]
+                    if b == "A": cnt[0] += 1
+                    elif b == "C": cnt[1] += 1
+                    elif b == "G": cnt[2] += 1
+                    elif b == "T": cnt[3] += 1
+            tot_t = sum(cnt)
+            if tot_t > 0:
+                p2[t] = sum((c / tot_t) ** 2 for c in cnt)
+
+    def _pair_agree_and_counts(pairs_list: list[tuple[int, int]]) -> tuple[np.ndarray, np.ndarray]:
+        if full_mat is not None:
+            idx1 = np.fromiter((a for a, _ in pairs_list), dtype=np.int64, count=len(pairs_list))
+            idx2 = np.fromiter((b for _, b in pairs_list), dtype=np.int64, count=len(pairs_list))
+            a1, a2 = full_mat[idx1], full_mat[idx2]
+            valid = ((a1 == 65) | (a1 == 67) | (a1 == 71) | (a1 == 84)) & ((a2 == 65) | (a2 == 67) | (a2 == 71) | (a2 == 84))
+            vc = valid.sum(axis=0).astype(np.float64)
+            ag = np.where(vc > 0.0, (valid & (a1 == a2)).sum(axis=0).astype(np.float64) / np.maximum(1.0, vc), p2)
+            return ag, vc
+        same_c = np.zeros(L, dtype=np.float64)
+        vc = np.zeros(L, dtype=np.float64)
+        for i1, i2 in pairs_list:
+            s1, s2 = cb_seqs[i1], cb_seqs[i2]
+            for p in range(L):
+                c1, c2 = s1[p], s2[p]
+                if c1 in "ACGT" and c2 in "ACGT":
+                    vc[p] += 1.0
+                    if c1 == c2:
+                        same_c[p] += 1.0
+        ag = np.where(vc > 0.0, same_c / np.maximum(1.0, vc), p2)
+        return ag, vc
+
     cand_starts = set()
     for i in range(0, L - anchor_win + 1, 2):
-        if np.mean(H[i : i + anchor_win]) >= 1.2:
+        if np.all(H[i : i + anchor_win] >= 1.2):
             cand_starts.add(i)
     i = 0
     while i < L:
@@ -298,8 +377,11 @@ def _cross_locus_agreement(
         for items in buckets.values():
             if len(items) < 2:
                 continue
-            chosen = [items[0]]
-            for idx, c in items[1:]:
+            pool = [it for it in items if "N" not in cb_seqs[it[0]][:L]]
+            if len(pool) < 2:
+                pool = items
+            chosen = [pool[0]]
+            for idx, c in pool[1:]:
                 if all(_is_diff_locus(c, c0) for _, c0 in chosen):
                     chosen.append((idx, c))
                     if len(chosen) >= 6:
@@ -315,30 +397,14 @@ def _cross_locus_agreement(
                 break
         if len(pairs) < 25:
             continue
-        idx1 = np.fromiter((a for a, _ in pairs), dtype=np.int64, count=len(pairs))
-        idx2 = np.fromiter((b for _, b in pairs), dtype=np.int64, count=len(pairs))
-        arr = np.frombuffer("".join(s[:L] for s in cb_seqs if len(s) >= L).encode("ascii"), dtype=np.uint8)
-        # Map original indices into valid-length matrix cleanly
-        if len(arr) == len(cb_seqs) * L:
-            mat = arr.reshape(len(cb_seqs), L)
-            a1, a2 = mat[idx1], mat[idx2]
-            valid = ((a1 == 65) | (a1 == 67) | (a1 == 71) | (a1 == 84)) & ((a2 == 65) | (a2 == 67) | (a2 == 71) | (a2 == 84))
-            agree = np.where(valid, (a1 == a2).astype(np.float64), 0.25).mean(axis=0, dtype=np.float64)
-        else:
-            agree = np.zeros(L, dtype=np.float64)
-            for i1, i2 in pairs:
-                s1, s2 = cb_seqs[i1], cb_seqs[i2]
-                for p in range(L):
-                    c1, c2 = s1[p], s2[p]
-                    if c1 in "ACGT" and c2 in "ACGT":
-                        if c1 == c2:
-                            agree[p] += 1.0
-                    else:
-                        agree[p] += 0.25
-            agree /= len(pairs)
+        agree, vc = _pair_agree_and_counts(pairs)
         outside = [p for p in var_pos if not (start <= p < start + anchor_win)]
-        excess = sum(max(0.0, agree[p] - 0.35) for p in outside)
-        best_profiles.append((excess, len(pairs), start, agree))
+        kappa2 = float(sum(
+            (max(0.0, agree[p] - p2[p]) / max(0.05, 1.0 - p2[p])) ** 2
+            for p in outside
+            if vc[p] > 0.0
+        ))
+        best_profiles.append((kappa2, len(pairs), start, agree))
 
     if not best_profiles:
         res0 = np.full(L, 0.25)
@@ -357,8 +423,11 @@ def _cross_locus_agreement(
         for items in bk.values():
             if len(items) < 2:
                 continue
-            chosen = [items[0]]
-            for idx, c in items[1:]:
+            pool = [it for it in items if "N" not in cb_seqs[it[0]][:L]]
+            if len(pool) < 2:
+                pool = items
+            chosen = [pool[0]]
+            for idx, c in pool[1:]:
                 if all(_is_diff_locus(c, c0) for _, c0 in chosen):
                     chosen.append((idx, c))
                     if len(chosen) >= 6:
@@ -374,34 +443,26 @@ def _cross_locus_agreement(
                 break
         if len(prs) < 20:
             return None
-        i1a = np.fromiter((a for a, _ in prs), dtype=np.int64, count=len(prs))
-        i2a = np.fromiter((b for _, b in prs), dtype=np.int64, count=len(prs))
-        ar2 = np.frombuffer("".join(s[:L] for s in cb_seqs if len(s) >= L).encode("ascii"), dtype=np.uint8)
-        if len(ar2) == len(cb_seqs) * L:
-            m2 = ar2.reshape(len(cb_seqs), L)
-            a1b, a2b = m2[i1a], m2[i2a]
-            v2 = ((a1b == 65) | (a1b == 67) | (a1b == 71) | (a1b == 84)) & ((a2b == 65) | (a2b == 67) | (a2b == 71) | (a2b == 84))
-            return np.where(v2, (a1b == a2b).astype(np.float64), 0.25).mean(axis=0, dtype=np.float64)
-        ag2 = np.zeros(L, dtype=np.float64)
-        for i1, i2 in prs:
-            s1, s2 = cb_seqs[i1], cb_seqs[i2]
-            for p in range(L):
-                c1, c2 = s1[p], s2[p]
-                if c1 in "ACGT" and c2 in "ACGT":
-                    if c1 == c2:
-                        ag2[p] += 1.0
-                else:
-                    ag2[p] += 0.25
-        return ag2 / len(prs)
+        ag2, _ = _pair_agree_and_counts(prs)
+        return ag2
 
-    # Unbias W1 without ever conditioning on fewer than `anchor_win` bases (leave-half-out for 10-14 bp CBs like Drop-seq!)
-    other_cb = [p for p in var_pos if not (best_start <= p < best_start + anchor_win) and best_agree[p] > 0.50]
     w1_pos = list(range(best_start, best_start + anchor_win))
+    other_cb = [p for p in var_pos if not (best_start <= p < best_start + anchor_win) and best_agree[p] > 0.50]
     if len(other_cb) >= anchor_win:
-        ag2 = _agree_given(other_cb[:anchor_win])
+        w2_pos = other_cb[:anchor_win]
+        ag2 = _agree_given(w2_pos)
         if ag2 is not None:
             for p in w1_pos:
                 best_agree[p] = ag2[p]
+            # Unconditional symmetric cross-fit: re-estimate outside W2 from clean W2 and unbias W2 from W3.
+            w2_set = set(w2_pos)
+            w3_pos = [p for p in var_pos if p not in w2_set and ag2[p] > 0.50]
+            if len(w3_pos) >= anchor_win:
+                ag3 = _agree_given(w3_pos[:anchor_win])
+                if ag3 is not None:
+                    best_agree = ag2.copy()
+                    for p in w2_pos:
+                        best_agree[p] = ag3[p]
     elif len(other_cb) >= 4:
         mid = len(w1_pos) // 2
         left_h, right_h = w1_pos[:mid], w1_pos[mid:]
@@ -414,6 +475,57 @@ def _cross_locus_agreement(
             for p in right_h:
                 best_agree[p] = ag_r[p]
     return (best_agree, int(best_npairs)) if return_stats else best_agree
+
+def _detect_5p_umi_tag(seqs: Sequence[str]) -> tuple[str, int, str] | None:
+    """Blindly detect a dual-read-class 5' UMI-tag architecture (e.g. Smart-seq3 / Smart-seq3xpress):
+    a conserved >=8-bp 5'-anchored tag at pos 0 present on >=2% of reads (no upper cap),
+    immediately followed by a high-entropy UMI (4-16 bp, H >= 1.4), a conserved spacer (2-8 bp, H < 0.8),
+    and variable cDNA (mean H >= 1.3 across the next 10 bp). Returns (tag, umi_len, spacer) or None.
+    """
+    n_s = min(4000, len(seqs))
+    sample = [s for s in (seqs[(i * len(seqs)) // n_s] for i in range(n_s)) if len(s) >= 40] if n_s > 0 else []
+    if len(sample) < 100:
+        return None
+    k8_cnt = Counter(s[:8] for s in sample if "N" not in s[:8] and len(set(s[:8])) >= 3)
+    if not k8_cnt:
+        return None
+    top_k8, n_hits = k8_cnt.most_common(1)[0]
+    frac = n_hits / len(sample)
+    if frac < 0.02 or n_hits < 20:
+        return None
+    tagged = [s for s in sample if s.startswith(top_k8)]
+    L_chk = min(48, int(np.median([len(s) for s in tagged])))
+    if L_chk < 26:
+        return None
+    H_t, _ = _pos_entropy_and_cov(tagged, L_chk)
+    # 1. Extend conserved 5' tag rightward from pos 8 while H < 0.6
+    tag_len = 8
+    while tag_len < L_chk - 16 and H_t[tag_len] < 0.6:
+        tag_len += 1
+    tag = "".join(Counter(s[p] for s in tagged if len(s) > p and s[p] in "ACGT").most_common(1)[0][0] for p in range(tag_len))
+    if len(set(tag)) < 3:
+        return None
+    # 2. High-entropy UMI span immediately following tag
+    u0 = tag_len
+    u1 = u0
+    while u1 < L_chk - 12 and H_t[u1] >= 1.4:
+        u1 += 1
+    umi_len = u1 - u0
+    if not (4 <= umi_len <= 16):
+        return None
+    # 3. Conserved spacer immediately following UMI (e.g. GGG on Smart-seq3 / Smart-seq3xpress)
+    sp0 = u1
+    sp1 = sp0
+    while sp1 < L_chk - 10 and H_t[sp1] < 0.8:
+        sp1 += 1
+    sp_len = sp1 - sp0
+    if not (2 <= sp_len <= 8):
+        return None
+    spacer = "".join(Counter(s[p] for s in tagged if len(s) > p and s[p] in "ACGT").most_common(1)[0][0] for p in range(sp0, sp1))
+    # 4. Variable cDNA immediately following spacer
+    if sp1 + 10 > L_chk or float(np.mean(H_t[sp1 : sp1 + 10])) < 1.3:
+        return None
+    return tag, umi_len, spacer
 
 
 def infer_chemistry(
@@ -428,7 +540,23 @@ def infer_chemistry(
     fastq_paths : list of 1 or 2 FASTQ paths (single-end/long-read or paired R1/R2; gzip supported).
     native_index : optional NativeIndex for fast open-syncmer genomic mappability scoring.
     """
-    paths = [Path(p) for p in fastq_paths]
+    if (
+        isinstance(fastq_paths, (list, tuple))
+        and len(fastq_paths) == 2
+        and isinstance(fastq_paths[0], (list, tuple))
+    ):
+        paths: list[Path | list[Path]] = [[Path(p) for p in fastq_paths[0]], [Path(p) for p in fastq_paths[1]]]
+        is_multi_file = len(paths[0]) > 1
+    elif (
+        isinstance(fastq_paths, (list, tuple))
+        and len(fastq_paths) == 1
+        and isinstance(fastq_paths[0], (list, tuple))
+    ):
+        paths = [[Path(p) for p in fastq_paths[0]]]
+        is_multi_file = len(paths[0]) > 1
+    else:
+        paths = [Path(p) for p in fastq_paths]
+        is_multi_file = False
     if not (1 <= len(paths) <= 2):
         raise ValueError(f"Expected 1 or 2 FASTQ streams, got {len(paths)}")
 
@@ -442,7 +570,7 @@ def infer_chemistry(
 
     # Measure genomic mappability via NativeIndex if supplied, else length+sequence diversity heuristic
     if native_index is not None:
-        if skipped_n_head and len(streams) == 2:
+        if (skipped_n_head or is_multi_file) and streams:
             import tempfile
             map_rates = []
             with tempfile.TemporaryDirectory() as _td:
@@ -451,7 +579,8 @@ def infer_chemistry(
                     tp.write_text("".join(f"@p{k}\n{seq}\n+\n{'I'*len(seq)}\n" for k, seq in enumerate(st[:400])))
                     map_rates.append(native_index.probe_mappability(tp, 400))
         else:
-            map_rates = [native_index.probe_mappability(p, 400) for p in paths]
+            first_paths = [p[0] if isinstance(p, list) else p for p in paths]
+            map_rates = [native_index.probe_mappability(p, 400) for p in first_paths]
         stream_scores = list(map_rates)
     else:
         map_rates = []
@@ -469,6 +598,15 @@ def infer_chemistry(
     if len(streams) == 1:
         st = streams[0]
         if med_lens[0] < 200:
+            ss3 = _detect_5p_umi_tag(st)
+            if ss3 is not None:
+                tag_s, u_len, sp_s = ss3
+                return ChemistrySpec(
+                    mode="smartseq3_umi", cb_stream=None, cdna_stream=0,
+                    cb_spans=[], umi_span=(len(tag_s), len(tag_s) + u_len),
+                    cb_len=0, umi_len=u_len, anchor_seq=f"{tag_s}|{sp_s}",
+                    pilot_reads=len(st), map_rates=map_rates,
+                )
             return ChemistrySpec(mode="single_end_no_cb", cdna_stream=0, pilot_reads=len(st), map_rates=map_rates)
         rc_tbl = str.maketrans("ACGTNacgtn", "TGCANtgcan")
         # Scan both orientations so 50/50 mixed-orientation ONT/PacBio adapters always clear min_frac!
@@ -619,6 +757,16 @@ def infer_chemistry(
                 found_cb_stream = cand_s
                 break
         if found_cb_stream is None:
+            for tag_s_idx in (0, 1):
+                ss3 = _detect_5p_umi_tag(streams[tag_s_idx])
+                if ss3 is not None:
+                    tag_s, u_len, sp_s = ss3
+                    return ChemistrySpec(
+                        mode="smartseq3_umi", cb_stream=None, cdna_stream=tag_s_idx,
+                        cb_spans=[], umi_span=(len(tag_s), len(tag_s) + u_len),
+                        cb_len=0, umi_len=u_len, anchor_seq=f"{tag_s}|{sp_s}",
+                        pilot_reads=len(streams[0]), map_rates=map_rates,
+                    )
             return ChemistrySpec(
                 mode="paired_no_cb", cb_stream=None, cdna_stream="paired",
                 cb_spans=[], umi_span=None, cb_len=0, umi_len=0,

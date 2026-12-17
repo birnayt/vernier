@@ -71,7 +71,7 @@ class Vernier:
                 isinstance(fastq_paths[0], (list, tuple))):
             r1_list = [Path(p) for p in fastq_paths[0]]
             r2_list = [Path(p) for p in fastq_paths[1]]
-            detect_pair = [r1_list[0], r2_list[0]]
+            detect_pair = [r1_list, r2_list]
             is_paired = True
         elif isinstance(fastq_paths, (list, tuple)) and len(fastq_paths) == 2:
             r1_list = [Path(fastq_paths[0])]
@@ -80,7 +80,7 @@ class Vernier:
             is_paired = True
         else:
             fq_list = [Path(p) for p in (fastq_paths if isinstance(fastq_paths, (list, tuple)) else [fastq_paths])]
-            detect_pair = [fq_list[0]]
+            detect_pair = [fq_list]
             is_paired = False
 
         if chemistry is not None:
@@ -88,7 +88,7 @@ class Vernier:
         elif seqspec is not None:
             chem = load_seqspec(seqspec)
         else:
-            for dp in detect_pair:
+            for dp in [p for item in detect_pair for p in (item if isinstance(item, list) else [item])]:
                 try:
                     if str(dp) == "-" or (dp.exists() and not stat.S_ISREG(dp.stat().st_mode)):
                         raise ValueError(
@@ -99,13 +99,17 @@ class Vernier:
                     pass
             chem = self.detect_chemistry(detect_pair)
         if export_seqspec_path is not None:
-            export_seqspec(chem, detect_pair, export_seqspec_path)
+            exp_fqs = [r1_list[0], r2_list[0]] if is_paired else [fq_list[0]]
+            export_seqspec(chem, exp_fqs, export_seqspec_path)
         genes_meta, txs_meta = self.index.load_gene_and_tx_metadata()
 
         if is_paired:
             anchor_spec = ""
             if chem.mode == "paired_no_cb":
                 anchor_spec = "__PAIRED_NO_CB__"
+            elif chem.mode == "smartseq3_umi":
+                tag_s, _, sp_s = chem.anchor_seq.partition("|")
+                anchor_spec = f"__SS3__:{tag_s}:{chem.umi_len}:{sp_s}:{int(chem.cdna_stream or 0)}"
             elif chem.mode == "anchor_relative_stagger":
                 anchor_spec = chem.anchor_spec
             adata, map_stats = self.index.map_and_quantify_paired_native(
@@ -124,9 +128,13 @@ class Vernier:
                 compute_isoforms=compute_isoforms,
             )
         else:
+            lr_anchor = chem.anchor_seq
+            if chem.mode == "smartseq3_umi":
+                tag_s, _, sp_s = chem.anchor_seq.partition("|")
+                lr_anchor = f"__SS3_SE__:{tag_s}:{chem.umi_len}:{sp_s}"
             adata, map_stats = self.index.map_and_quantify_long_native(
                 fq_list,
-                anchor_seq=chem.anchor_seq,
+                anchor_seq=lr_anchor,
                 cb_len=chem.cb_len,
                 umi_len=chem.umi_len,
                 genes_meta=genes_meta,

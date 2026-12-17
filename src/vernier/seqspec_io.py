@@ -340,6 +340,11 @@ def export_seqspec(
     assay_name: str = "vernier-inferred",
 ) -> Path:
     """Export a VERNIER ChemistrySpec to a schema-valid seqspec 0.3/0.4 YAML file (passes `seqspec check`)."""
+    if spec.mode == "smartseq3_umi":
+        raise NotImplementedError(
+            "export_seqspec does not yet support dual-read-class smartseq3_umi chemistries "
+            "(per-read conditional 5' UMI-tag vs internal read splitting cannot be represented as fixed-offset seqspec spans)."
+        )
     if spec.mode == "anchor_relative_stagger":
         raise NotImplementedError(
             "Variable-length phasing-stagger chemistries (anchor_relative_stagger) cannot be represented "
