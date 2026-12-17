@@ -337,18 +337,19 @@ def quantify_molecules(
             if cb in whitelist:
                 cb_map[cb] = cb
             else:
-                found = cb
+                hits = []
                 for i in range(len(cb)):
                     for b in "ACGT":
                         if b == cb[i]:
                             continue
                         cand = cb[:i] + b + cb[i + 1 :]
                         if cand in whitelist:
-                            found = cand
-                            break
-                    if found != cb:
+                            hits.append(cand)
+                            if len(hits) > 1:
+                                break
+                    if len(hits) > 1:
                         break
-                cb_map[cb] = found
+                cb_map[cb] = hits[0] if len(hits) == 1 else cb
     else:
         cb_map = _deconvolve_barcodes_whitelist_free(raw_cb_reads, allow_indel=allow_indel_umi, has_umi=has_umi)
 

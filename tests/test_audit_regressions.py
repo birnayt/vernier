@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from vernier import Vernier, infer_chemistry, quantify_molecules
+from vernier import ChemistrySpec, Vernier, infer_chemistry, quantify_molecules
 from vernier.quantify import _deconvolve_barcodes_whitelist_free
 
 RC = str.maketrans("ACGTNacgtn", "TGCANtgcan")
@@ -1102,4 +1102,76 @@ def test_v040_cavity_small_count_vanishing_correction_12bp(tmp_path):
         else:
             assert rel_err < 1e-3, f"Moderate 12-bp UMI count inflated: true={n} got={val}"
 
+
+def test_whitelist_unique_1edit_parity_native_and_python(tmp_path: Path):
+    """Non-exact whitelist barcodes must correct only when a unique 1-substitution neighbor exists,
+    matching identically across native (packed <=28 nt and string fallback) and Python quantification."""
+    fa, gtf, c1, c2 = _make_mini_genome(tmp_path)
+    v = Vernier.from_reference(fa, gtf, n_threads=2)
+    genes = [("G1", "GENE1", "chrA", 1), ("G2", "GENE2", "chrB", 1)]
+    txs = [("T1", 0), ("T2", 1)]
+
+    rng = random.Random(203)
+    umis: list[str] = []
+    while len(umis) < 64:
+        cand = "".join(rng.choices("ACGT", k=12))
+        if all(sum(x != y for x, y in zip(cand, u)) > 2 for u in umis):
+            umis.append(cand)
+    read_g1 = c1[950:1050]
+    read_g2 = c2[900:1000]
+
+    raw16 = "TCGACTGACTACGTAC"
+    a16 = "A" + raw16[1:]
+    b16_last = raw16[:-1] + "G"
+    b16_same = "G" + raw16[1:]
+    raw30 = "TCGACTGACTACGTACAGACTCGACTACGT"
+    a30 = "A" + raw30[1:]
+    b30_last = raw30[:-1] + "G"
+    b30_same = "G" + raw30[1:]
+
+    # (label, cb_len, ca, cb, child, wl_enabled, expected_reads_map, expected_b_g1)
+    cases = [
+        ("exact_near_16", 16, a16, b16_same, a16, True, {a16: 48, b16_same: 32}, 0.0),
+        ("unique_16", 16, a16, "G" + b16_last[1:], raw16, True, {a16: 48, "G" + b16_last[1:]: 32}, 0.0),
+        ("no_hit_16", 16, a16, b16_same, "TT" + raw16[2:], True, {a16: 32, b16_same: 32, "TT" + raw16[2:]: 16}, 0.0),
+        ("tie_same_site_16", 16, a16, b16_same, raw16, True, {a16: 32, b16_same: 32, raw16: 16}, 0.0),
+        ("tie_two_sites_16", 16, a16, b16_last, raw16, True, {a16: 32, b16_last: 32, raw16: 16}, 0.0),
+        ("tie_two_sites_rev_16", 16, a16[::-1], b16_last[::-1], raw16[::-1], True, {a16[::-1]: 32, b16_last[::-1]: 32, raw16[::-1]: 16}, 0.0),
+        ("n_base_unique_16", 16, a16, "C" + b16_last[1:], "N" + raw16[1:], True, {a16: 48, "C" + b16_last[1:]: 32}, 0.0),
+        ("n_base_tie_16", 16, a16, b16_same, "N" + raw16[1:], True, {a16: 32, b16_same: 32, "N" + raw16[1:]: 16}, 0.0),
+        ("unique_30", 30, a30, "G" + b30_last[1:], raw30, True, {a30: 48, "G" + b30_last[1:]: 32}, 0.0),
+        ("tie_same_site_30", 30, a30, b30_same, raw30, True, {a30: 32, b30_same: 32, raw30: 16}, 0.0),
+        ("tie_two_sites_30", 30, a30, b30_last, raw30, True, {a30: 32, b30_last: 32, raw30: 16}, 0.0),
+        ("whitelist_none_16", 16, a16, b16_same, raw16, False, {a16: 48, b16_same: 32}, 0.0),
+    ]
+
+    r1, r2, mol = tmp_path / "wl_r1.fq", tmp_path / "wl_r2.fq", tmp_path / "wl_mol.tsv"
+    for label, cb_len, ca, cb, child, use_wl, exp_reads, exp_b_g1 in cases:
+        spec = ChemistrySpec(
+            mode="standard_droplet",
+            cb_stream=0,
+            cdna_stream=1,
+            cb_spans=[(0, cb_len)],
+            umi_span=(cb_len, cb_len + 12),
+            cb_len=cb_len,
+            umi_len=12,
+        )
+        rows = [(ca, i) for i in range(32)] + [(cb, i) for i in range(32, 64)] + [(child, i) for i in range(16)]
+        with r1.open("w") as f1, r2.open("w") as f2, mol.open("w") as fm:
+            for rid, (bc, i) in enumerate(rows):
+                gene = i // 32
+                seq = read_g1 if gene == 0 else read_g2
+                f1.write(f"@r{rid}\n{bc}{umis[i]}\n+\n{'I' * (cb_len + 12)}\n")
+                f2.write(f"@r{rid}\n{seq}\n+\n{'I' * len(seq)}\n")
+                fm.write(f"{bc}\t{umis[i]}\t{gene}\t{gene}\t0\t0.0\n")
+
+        wl = {ca, cb} if use_wl else None
+        ad_nat = v.map_and_quantify([r1, r2], chemistry=spec, protocol_strand="forward", whitelist=wl)
+        ad_py = quantify_molecules(mol, genes, txs, whitelist=wl)
+        for api_name, ad in (("native", ad_nat), ("python", ad_py)):
+            got_reads = {str(k): int(val) for k, val in zip(ad.obs_names, ad.obs["n_reads"])}
+            assert sum(got_reads.values()) == 80, f"{label}/{api_name}: read total mismatch {got_reads}"
+            assert got_reads == exp_reads, f"{label}/{api_name}: expected {exp_reads}, got {got_reads}"
+            b_g1 = float(ad[[cb], ["G1"]].X[0, 0])
+            assert b_g1 == pytest.approx(exp_b_g1, abs=1e-6), f"{label}/{api_name}: B:G1 expected {exp_b_g1}, got {b_g1}"
 

@@ -828,33 +828,34 @@ static inline QuantResult run_native_quantification(
             (void)cnt;
             if ((pk >> 63) == 0) {
                 if (wl_u64.count(pk)) continue;
-                uint64_t hit = 0; bool found = false;
+                uint64_t hit = 0; unsigned matches = 0;
                 size_t L = static_cast<size_t>((pk >> 58) & 31ULL);
-                for (size_t i = 0; i < L && !found; ++i) {
+                for (size_t i = 0; i < L && matches < 2; ++i) {
                     uint64_t sh = 2ULL * i;
                     for (uint64_t d = 1; d <= 3; ++d) {
                         uint64_t nb = pk ^ (d << sh);
-                        if (wl_u64.count(nb)) { hit = nb; found = true; break; }
+                        if (wl_u64.count(nb)) { hit = nb; if (++matches > 1) break; }
                     }
                 }
-                if (found) { cb_remap[pk] = hit; n_bc_merged++; }
+                if (matches == 1) { cb_remap[pk] = hit; n_bc_merged++; }
             } else {
                 const std::string s = acc.cb_fallback_pool[static_cast<size_t>(pk & 0x7FFFFFFFFFFFFFFFULL)];
                 if (whitelist->count(s)) continue;
                 static constexpr char ACGT[4] = {'A', 'C', 'G', 'T'};
-                std::string tmp = s; bool found = false;
-                for (size_t i = 0; i < s.size() && !found; ++i) {
+                std::string tmp = s, hit; unsigned matches = 0;
+                for (size_t i = 0; i < s.size() && matches < 2; ++i) {
                     char orig = s[i];
                     for (char b : ACGT) {
                         if (b == orig) continue;
                         tmp[i] = b;
                         if (whitelist->count(tmp)) {
-                            cb_remap[pk] = acc.encode_cb(tmp);
-                            n_bc_merged++; found = true; break;
+                            hit = tmp;
+                            if (++matches > 1) break;
                         }
                     }
                     tmp[i] = orig;
                 }
+                if (matches == 1) { cb_remap[pk] = acc.encode_cb(hit); n_bc_merged++; }
             }
         }
     } else if (acc.cb_counts.size() >= 2) {
