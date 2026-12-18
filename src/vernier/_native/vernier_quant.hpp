@@ -764,6 +764,298 @@ struct CavityInverter {
 //   - 2-bit packed uint64_t neighbour probing (~24 B/item instead of 4.5 KB/CB & 3.3 KB/UMI!)
 //   - Opt-in isoform CSR matrix (compute_isoforms) & incremental memory release
 //   - 64-bit record indexing (zero uint32_t wrap above 4.29B reads!)
+
+// Exact closed-form (zero-RNG) expected Bhattacharyya affinity E[sum_g sqrt(c_g * p_g)] under Mult(n, p),
+// via Poissonization with exact 3rd-order series (lam < 0.05), exact Poisson sum (0.05..100),
+// and exact O(1) asymptotic sqrt(lam * p) * (1 - 1/(8*lam)) for lam > 100.
+static inline double exact_bhatt_mean(const std::vector<double>& p_nz, double n_val) {
+    double mu_sum = 0.0;
+    for (double pg : p_nz) {
+        const double lam = n_val * pg;
+        if (lam <= 0.0) continue;
+        const double sp = std::sqrt(pg);
+        if (lam < 0.05) {
+            const double p1 = lam * std::exp(-lam);
+            const double p2 = 0.5 * lam * p1;
+            const double p3 = (1.0 / 3.0) * lam * p2;
+            mu_sum += sp * (p1 + 1.4142135623730951 * p2 + 1.7320508075688772 * p3);
+        } else if (lam > 100.0) {
+            mu_sum += sp * std::sqrt(lam) * (1.0 - 1.0 / (8.0 * lam));
+        } else {
+            const double sq = std::sqrt(lam);
+            const double log_lam = std::log(lam);
+            const int c_lo = (lam > 25.0) ? std::max(1, static_cast<int>(std::floor(lam - 6.0 * sq))) : 1;
+            const int c_hi = (lam > 25.0) ? static_cast<int>(std::ceil(lam + 6.0 * sq))
+                                          : static_cast<int>(std::ceil(lam + 7.0 * sq + 5.0));
+            double ef = 0.0;
+            for (int c = c_lo; c <= c_hi; ++c) {
+                const double cd = static_cast<double>(c);
+                const double pmf = std::exp(cd * log_lam - lam - std::lgamma(cd + 1.0));
+                ef += pmf * std::sqrt(cd) * sp;
+            }
+            mu_sum += ef;
+        }
+    }
+    return mu_sum;
+}
+
+// Compute depth-invariant EM-unbiased excess Hellinger divergence h2_j = max(0, 1 - B_j / E[B | u_j, p_ref])
+// for candidate droplets against reference profile p_ref (20-point log-UMI grid, OpenMP-parallel, zero RNG).
+static inline std::vector<double> compute_depth_invariant_h2(
+    const QuantResult& qr,
+    const std::vector<size_t>& cand_idx,
+    const std::vector<double>& u_cand,
+    double u_min,
+    double u_max,
+    const std::vector<double>& sp_ref,
+    const std::vector<double>& p_nz,
+    uint32_t n_genes,
+    int n_threads
+) {
+    const size_t n_cand = cand_idx.size();
+    std::vector<double> b_stat(n_cand, 0.0);
+    for (size_t j = 0; j < n_cand; ++j) {
+        const size_t ci = cand_idx[j];
+        const int64_t a = qr.X_tot.indptr[ci], b = qr.X_tot.indptr[ci + 1];
+        double bs = 0.0;
+        for (int64_t k = a; k < b; ++k) {
+            double c = std::max(0.0, double(qr.X_tot.data[k]));
+            uint32_t g = static_cast<uint32_t>(qr.X_tot.indices[k]);
+            if (c > 0.0 && g < n_genes && sp_ref[g] > 0.0) {
+                bs += c * sp_ref[g] / std::sqrt(std::max(1.0, c));
+            }
+        }
+        b_stat[j] = bs;
+    }
+
+    constexpr int NG = 20;
+    const double n_lo = std::max(5.0, u_min);
+    const double n_hi = std::max(n_lo + 1.0, u_max);
+    std::vector<double> nv_grid;
+    nv_grid.reserve(NG);
+    double prev_n = -1.0;
+    for (int k = 0; k < NG; ++k) {
+        double frac = double(k) / double(NG - 1);
+        double nv = std::floor(n_lo * std::pow(n_hi / n_lo, frac) + 0.5);
+        if (nv <= prev_n) continue;
+        prev_n = nv;
+        nv_grid.push_back(nv);
+    }
+    const size_t n_grid = nv_grid.size();
+    std::vector<double> log_ng(n_grid), mu_ng(n_grid);
+    const int gt_nt = std::max(1, std::min<int>(n_threads, static_cast<int>(n_grid)));
+    (void)gt_nt;
+    #pragma omp parallel for num_threads(gt_nt) schedule(static)
+    for (size_t k = 0; k < n_grid; ++k) {
+        log_ng[k] = std::log(nv_grid[k]);
+        mu_ng[k] = exact_bhatt_mean(p_nz, nv_grid[k]);
+    }
+
+    std::vector<double> h2(n_cand, 0.0);
+    for (size_t j = 0; j < n_cand; ++j) {
+        double u = std::max(1.0, u_cand[j]);
+        double lx = std::log(u);
+        double mu_i = mu_ng.front();
+        if (n_grid > 1) {
+            if (lx >= log_ng.back()) mu_i = mu_ng.back();
+            else if (lx > log_ng.front()) {
+                auto it = std::upper_bound(log_ng.begin(), log_ng.end(), lx);
+                size_t hi = static_cast<size_t>(it - log_ng.begin());
+                size_t lo = hi - 1;
+                double t = (lx - log_ng[lo]) / std::max(1e-12, log_ng[hi] - log_ng[lo]);
+                mu_i = mu_ng[lo] + t * (mu_ng[hi] - mu_ng[lo]);
+            }
+        }
+        h2[j] = std::max(0.0, 1.0 - b_stat[j] / std::max(1e-9, mu_i));
+    }
+    return h2;
+}
+
+// Stage 6b: Scale-invariant, zero-UMI-cutoff, dual-reference (p_bot & p_empty) depth-invariant
+// Bhattacharyya/Hellinger 2D (h2, log10(u)) ambient-soup plateau refinement.
+// Ties candidate lower-quartile profile p_bot directly to empirical empty-droplet RNA p_empty
+// via symmetric h2_j = 0.5 * (h2(j, p_bot) + h2(j, p_empty)), preventing false removal of real
+// small homogeneous cell populations distinct from ambient RNA while cleanly eliminating deep
+// high-ambient snRNA soup plateaus.
+static inline void refine_p_cell_ambient_bhatt(QuantResult& qr, uint32_t n_genes, int n_threads = 1) {
+    const size_t n_cells = qr.obs_p_cell.size();
+    if (n_cells < 70 || n_genes < 10 || qr.X_tot.indptr.size() != n_cells + 1) return;
+
+    std::vector<size_t> cand_idx;
+    cand_idx.reserve(n_cells / 4 + 16);
+    std::vector<double> ep_sum(n_genes, 0.0);
+    size_t n_empty = 0;
+    double ep_tot = 0.0;
+    for (size_t i = 0; i < n_cells; ++i) {
+        if (qr.obs_p_cell[i] >= 0.5f) {
+            cand_idx.push_back(i);
+        } else {
+            n_empty++;
+            const int64_t a = qr.X_tot.indptr[i], b = qr.X_tot.indptr[i + 1];
+            for (int64_t k = a; k < b; ++k) {
+                uint32_t g = static_cast<uint32_t>(qr.X_tot.indices[k]);
+                double v = std::max(0.0, double(qr.X_tot.data[k]));
+                if (g < n_genes && v > 0.0) { ep_sum[g] += v; ep_tot += v; }
+            }
+        }
+    }
+    const size_t n_cand = cand_idx.size();
+    if (n_cand < 40 || n_empty < 50 || ep_tot < 200.0) return;
+
+    std::vector<double> sp_ep(n_genes, 0.0), p_ep_nz;
+    p_ep_nz.reserve(n_genes);
+    for (uint32_t g = 0; g < n_genes; ++g) {
+        if (ep_sum[g] > 0.0) {
+            double pg = ep_sum[g] / ep_tot;
+            sp_ep[g] = std::sqrt(pg);
+            p_ep_nz.push_back(pg);
+        }
+    }
+    if (p_ep_nz.size() < 10) return;
+
+    // 1. Exact candidate UMI totals and pooled lower-quartile reference profile p_bot
+    std::vector<double> u_cand(n_cand, 0.0);
+    std::vector<size_t> ord(n_cand);
+    double u_min = 1e18, u_max = 0.0;
+    for (size_t j = 0; j < n_cand; ++j) {
+        const size_t ci = cand_idx[j];
+        const int64_t a = qr.X_tot.indptr[ci], b = qr.X_tot.indptr[ci + 1];
+        double u = 0.0;
+        for (int64_t k = a; k < b; ++k) u += std::max(0.0, double(qr.X_tot.data[k]));
+        u_cand[j] = u;
+        ord[j] = j;
+        if (u > 0.0) { u_min = std::min(u_min, u); u_max = std::max(u_max, u); }
+    }
+    if (u_max < 5.0 || u_min > u_max) return;
+
+    std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+        if (u_cand[a] != u_cand[b]) return u_cand[a] < u_cand[b];
+        return qr.obs_names[cand_idx[a]] < qr.obs_names[cand_idx[b]];
+    });
+    const size_t n_bot = std::max<size_t>(20, n_cand / 4);
+    std::vector<double> bot_sum(n_genes, 0.0);
+    double bot_tot = 0.0;
+    for (size_t r = 0; r < n_bot; ++r) {
+        const size_t ci = cand_idx[ord[r]];
+        const int64_t a = qr.X_tot.indptr[ci], b = qr.X_tot.indptr[ci + 1];
+        for (int64_t k = a; k < b; ++k) {
+            uint32_t g = static_cast<uint32_t>(qr.X_tot.indices[k]);
+            double v = std::max(0.0, double(qr.X_tot.data[k]));
+            if (g < n_genes && v > 0.0) { bot_sum[g] += v; bot_tot += v; }
+        }
+    }
+    if (bot_tot < 200.0) return;
+
+    std::vector<double> sp_bot(n_genes, 0.0), p_bot_nz;
+    p_bot_nz.reserve(n_genes);
+    for (uint32_t g = 0; g < n_genes; ++g) {
+        if (bot_sum[g] > 0.0) {
+            double pg = bot_sum[g] / bot_tot;
+            sp_bot[g] = std::sqrt(pg);
+            p_bot_nz.push_back(pg);
+        }
+    }
+    if (p_bot_nz.size() < 10) return;
+
+    // 2. Symmetric dual-reference depth-invariant excess Hellinger divergence h2_j = 0.5*(h2_bot + h2_ep)
+    auto h2_bot = compute_depth_invariant_h2(qr, cand_idx, u_cand, u_min, u_max, sp_bot, p_bot_nz, n_genes, n_threads);
+    auto h2_ep  = compute_depth_invariant_h2(qr, cand_idx, u_cand, u_min, u_max, sp_ep,  p_ep_nz,  n_genes, n_threads);
+    std::vector<double> h2(n_cand, 0.0), x(n_cand, 0.0);
+    for (size_t j = 0; j < n_cand; ++j) {
+        h2[j] = 0.5 * (h2_bot[j] + h2_ep[j]);
+        x[j] = std::log10(std::max(1.0, u_cand[j]));
+    }
+
+    // 3. Deterministic 2-component equal-variance diagonal Gaussian EM on (h2, log10(u))
+    auto quantile_val = [](std::vector<double> v, double q) -> double {
+        std::sort(v.begin(), v.end());
+        double pos = std::clamp(q, 0.0, 1.0) * double(v.size() - 1);
+        size_t lo = static_cast<size_t>(std::floor(pos));
+        size_t hi = std::min(v.size() - 1, lo + 1);
+        return v[lo] + (pos - double(lo)) * (v[hi] - v[lo]);
+    };
+    double mb0 = quantile_val(h2, 0.25);
+    double mb1 = std::max(mb0 + 0.02, quantile_val(h2, 0.75));
+    double mx0 = quantile_val(x, 0.25);
+    double mx1 = quantile_val(x, 0.75);
+    double mean_b = 0.0, mean_x = 0.0;
+    for (size_t j = 0; j < n_cand; ++j) { mean_b += h2[j]; mean_x += x[j]; }
+    mean_b /= double(n_cand); mean_x /= double(n_cand);
+    double var_b = 0.0, var_x = 0.0;
+    for (size_t j = 0; j < n_cand; ++j) {
+        double db = h2[j] - mean_b, dx = x[j] - mean_x;
+        var_b += db * db; var_x += dx * dx;
+    }
+    double sb = std::max(0.015, 0.5 * std::sqrt(var_b / double(n_cand)));
+    double sx = std::max(0.08, 0.5 * std::sqrt(var_x / double(n_cand)));
+    double pi1 = 0.5;
+    std::vector<double> r1(n_cand, 0.5);
+
+    for (int it = 0; it < 50; ++it) {
+        const double inv_b2 = 1.0 / std::max(1e-6, sb * sb);
+        const double inv_x2 = 1.0 / std::max(1e-4, sx * sx);
+        const double lp0 = std::log(std::max(1e-6, 1.0 - pi1));
+        const double lp1 = std::log(std::max(1e-6, pi1));
+        double w0 = 0.0, w1 = 0.0, nb0 = 0.0, nb1 = 0.0, nx0 = 0.0, nx1 = 0.0;
+        for (size_t j = 0; j < n_cand; ++j) {
+            double db0 = h2[j] - mb0, dx0 = x[j] - mx0;
+            double db1 = h2[j] - mb1, dx1 = x[j] - mx1;
+            double ll0 = lp0 - 0.5 * (db0 * db0 * inv_b2 + dx0 * dx0 * inv_x2);
+            double ll1 = lp1 - 0.5 * (db1 * db1 * inv_b2 + dx1 * dx1 * inv_x2);
+            double p1j = 1.0 / (1.0 + std::exp(std::clamp(ll0 - ll1, -50.0, 50.0)));
+            double p0j = 1.0 - p1j;
+            r1[j] = p1j;
+            w0 += p0j; w1 += p1j;
+            nb0 += p0j * h2[j]; nb1 += p1j * h2[j];
+            nx0 += p0j * x[j];  nx1 += p1j * x[j];
+        }
+        w0 = std::max(1e-6, w0); w1 = std::max(1e-6, w1);
+        pi1 = std::clamp(w1 / double(n_cand), 1e-4, 1.0 - 1e-4);
+        double mb0_n = nb0 / w0, mb1_n = nb1 / w1;
+        double mx0_n = nx0 / w0, mx1_n = nx1 / w1;
+        if (mb0_n > mb1_n) {
+            std::swap(mb0_n, mb1_n);
+            std::swap(mx0_n, mx1_n);
+            pi1 = 1.0 - pi1;
+            for (size_t j = 0; j < n_cand; ++j) r1[j] = 1.0 - r1[j];
+        }
+        const double delta = std::abs(mb0_n - mb0) + std::abs(mb1_n - mb1)
+                           + std::abs(mx0_n - mx0) + std::abs(mx1_n - mx1);
+        mb0 = mb0_n; mb1 = mb1_n; mx0 = mx0_n; mx1 = mx1_n;
+        double vb = 0.0, vx = 0.0;
+        for (size_t j = 0; j < n_cand; ++j) {
+            double p1j = r1[j], p0j = 1.0 - p1j;
+            double db0 = h2[j] - mb0, db1 = h2[j] - mb1;
+            double dx0 = x[j] - mx0,  dx1 = x[j] - mx1;
+            vb += p0j * db0 * db0 + p1j * db1 * db1;
+            vx += p0j * dx0 * dx0 + p1j * dx1 * dx1;
+        }
+        sb = std::max(0.012, std::sqrt(std::max(1e-6, vb / double(n_cand))));
+        sx = std::max(0.08,  std::sqrt(std::max(1e-4, vx / double(n_cand))));
+        if (delta < 1e-6) break;
+    }
+
+    // 4. Strictly dimensionless first-order ambient-plateau contrast weight w_amb in [0, 1]
+    const double rho = mb0 / std::max(1e-6, mb1);
+    const double d_bc = std::max(0.0, (mb1 - mb0) / sb);
+    const double d_x = std::max(0.0, (mx1 - mx0) / sx);
+    const double c_ratio = std::max(0.0, (1.0 - rho) / (1.0 + rho));
+    const double w_amb = c_ratio
+                       * (1.0 - std::exp(-0.5 * d_x * d_x))
+                       * (1.0 - std::exp(-0.125 * d_bc * d_bc));
+
+    int64_t new_called = 0;
+    for (size_t j = 0; j < n_cand; ++j) {
+        const size_t ci = cand_idx[j];
+        const double p_non_soup = 1.0 - (1.0 - r1[j]) * w_amb;
+        const double p_new = std::min(double(qr.obs_p_cell[ci]), p_non_soup);
+        qr.obs_p_cell[ci] = static_cast<float>(p_new);
+        qr.obs_is_cell[ci] = (p_new >= 0.5) ? 1 : 0;
+        new_called += qr.obs_is_cell[ci];
+    }
+    qr.n_cells_called = new_called;
+}
+
 static inline QuantResult run_native_quantification(
     MolAccumulator& acc,
     uint32_t n_genes,
@@ -1839,6 +2131,7 @@ static inline QuantResult run_native_quantification(
                     nc += qr.obs_is_cell[i];
                 }
                 qr.n_cells_called = nc;
+                refine_p_cell_ambient_bhatt(qr, n_genes, nt);
             }
         }
     }

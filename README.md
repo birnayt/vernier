@@ -18,6 +18,10 @@ https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 - **Whitelist-free quantification.** Barcode errors are corrected without a whitelist, UMIs are deduplicated, and per-cell EM keeps spliced + unspliced + ambiguous equal to the total.
 - **Direct handoff.** Output is an unfiltered, ambient-preserving `AnnData` that goes straight into `Meniscus().fit_transform(adata)`.
 
+## What's new in v0.4.3
+
+- **Ambient-aware snRNA cell-caller refinement:** Adds a continuous, zero-RNG, dual-reference Bhattacharyya check against both the candidate lower quartile and empirical empty droplets after the 1D knee. Across six deep high-ambient snRNA libraries, called droplets drop from 489,498 to 85,998 (97.8% author recall; 2.25% inside the soup band pruned), with zero call flips on 89 clean SRA libraries and PBMC 2M (1,228 cells).
+
 ## What's new in v0.4.2
 
 - **Unique 1-edit whitelist match (#1):** Whitelist barcode rescue now requires a unique 1-substitution neighbor across native and Python paths (no arbitrary first-match tie-breaking; whitelist-free mode unchanged).

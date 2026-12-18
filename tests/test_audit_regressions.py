@@ -1312,3 +1312,137 @@ def test_v042_smartseq3_dual_read_class_detection_dedup_and_isoforms(tmp_path):
     assert sp_100.mode == "smartseq3_umi" and sp_100.umi_len == 8
     sp_s2 = v.detect_chemistry([p1_int, p2_int])
     assert sp_s2.mode == "paired_no_cb", f"Smart-seq2 misclassified: {sp_s2.to_dict()}"
+
+
+def test_v043_high_soup_snrna_ambient_bhatt_and_cpp_python_parity(tmp_path: Path):
+    """Verify dual-reference (p_bot & p_empty) depth-invariant Bhattacharyya/Hellinger 2D EM:
+    (1) rejects a deep high-ambient nuclear-soup plateau that fools 1D Zipf alone (fails on v0.4.2!),
+    (2) preserves a real homogeneous small cell population distinct from ambient RNA (zero false deletion!),
+    (3) preserves pure unimodal populations, and (4) matches identically between C++ and Python."""
+    import shutil, subprocess
+
+    np_rng = np.random.default_rng(4343)
+    n_genes = 200
+    genes = [(f"G{i}", f"GENE{i}", "chr1", 1) for i in range(n_genes)]
+    txs = [(f"T{i}", i) for i in range(n_genes)]
+
+    p_soup = np.full(n_genes, 0.25 / (n_genes - 30))
+    p_soup[:30] = 0.75 / 30
+    p_soup /= p_soup.sum()
+
+    def make_type(lo, hi):
+        pt_v = p_soup * 0.20
+        pt_v[lo:hi] += 0.80 / (hi - lo)
+        return pt_v / pt_v.sum()
+
+    p_types = [make_type(30, 70), make_type(70, 120), make_type(120, 170)]
+    p_small_real = make_type(170, 200)
+
+    def mk_bc(idx):
+        v = idx + 12345
+        return "".join("ACGT"[(v >> (2 * k)) & 3] for k in range(16))
+
+    def mk_umi(idx):
+        v = (idx * 2654435761 + 17) & ((1 << 24) - 1)
+        return "".join("ACGT"[(v >> (2 * k)) & 3] for k in range(12))
+
+    # (1) High-soup plateau fixture: 80 real nuclei (~500 UMIs) + 800 soup GEMs (~150 UMIs) + 8,000 1-UMI dust
+    rows, true_cells, soup_bcs, uid = [], set(), set(), 0
+    for ci in range(80):
+        bc = mk_bc(ci); true_cells.add(bc)
+        cnts = np_rng.multinomial(int(np_rng.lognormal(np.log(500.0), 0.18)), p_types[ci % 3])
+        for g in np.flatnonzero(cnts):
+            for _ in range(int(cnts[g])):
+                uid += 1; rows.append((bc, mk_umi(uid), int(g)))
+    for si in range(800):
+        bc = mk_bc(1000 + si); soup_bcs.add(bc)
+        cnts = np_rng.multinomial(int(np_rng.lognormal(np.log(150.0), 0.12)), p_soup)
+        for g in np.flatnonzero(cnts):
+            for _ in range(int(cnts[g])):
+                uid += 1; rows.append((bc, mk_umi(uid), int(g)))
+    for di in range(8000):
+        bc = mk_bc(10000 + di)
+        g = int(np_rng.choice(n_genes, p=p_soup))
+        uid += 1; rows.append((bc, mk_umi(uid), g))
+
+    mol_tsv = tmp_path / "snrna_soup.tsv"
+    with mol_tsv.open("w") as f:
+        for bc, umi, g in rows:
+            f.write(f"{bc}\t{umi}\t{g}\t{g}\t0\t0.0\n")
+
+    ad_py = quantify_molecules(mol_tsv, genes, txs, whitelist=None)
+    called_py = set(ad_py.obs_names[ad_py.obs["p_cell"] >= 0.5])
+    cell_rec = len(called_py & true_cells)
+    soup_fp = len(called_py & soup_bcs)
+    assert cell_rec >= 76, f"Lost real cells: {cell_rec}/80"
+    assert soup_fp <= 15, f"Ambient-soup plateau leaked into called cells: {soup_fp}/800"
+    soup_med_p = float(np.median(ad_py.obs.loc[sorted(soup_bcs), "p_cell"].values))
+    assert soup_med_p < 0.35, f"Expected Stage 6b to suppress soup p_cell, got med={soup_med_p}"
+
+    # (2) Counter-fixture: same geometry, but the 800 low-UMI droplets are a REAL homogeneous small cell type
+    #     distinct from tissue ambient RNA (e.g., thinned oligodendrocytes/preadipocytes in brain/fat)!
+    rows_sm, sm_bcs = [], set()
+    p_amb_tissue = 0.50 * p_soup + 0.50 * (p_types[0] + p_types[1] + p_types[2]) / 3.0
+    p_amb_tissue /= p_amb_tissue.sum()
+    for ci in range(80):
+        bc = mk_bc(ci)
+        cnts = np_rng.multinomial(int(np_rng.lognormal(np.log(500.0), 0.18)), p_types[ci % 3])
+        for g in np.flatnonzero(cnts):
+            for _ in range(int(cnts[g])):
+                uid += 1; rows_sm.append((bc, mk_umi(uid), int(g)))
+    for si in range(800):
+        bc = mk_bc(1000 + si); sm_bcs.add(bc)
+        cnts = np_rng.multinomial(int(np_rng.lognormal(np.log(150.0), 0.12)), p_small_real)
+        for g in np.flatnonzero(cnts):
+            for _ in range(int(cnts[g])):
+                uid += 1; rows_sm.append((bc, mk_umi(uid), int(g)))
+    for di in range(8000):
+        bc = mk_bc(10000 + di)
+        g = int(np_rng.choice(n_genes, p=p_amb_tissue))
+        uid += 1; rows_sm.append((bc, mk_umi(uid), g))
+    sm_tsv = tmp_path / "real_small_type.tsv"
+    with sm_tsv.open("w") as f:
+        for bc, umi, g in rows_sm:
+            f.write(f"{bc}\t{umi}\t{g}\t{g}\t0\t0.0\n")
+    ad_sm = quantify_molecules(sm_tsv, genes, txs, whitelist=None)
+    called_sm = set(ad_sm.obs_names[ad_sm.obs["p_cell"] >= 0.5])
+    assert len(called_sm & sm_bcs) >= 780, f"Deleted real small homogeneous cell type: {len(called_sm & sm_bcs)}/800"
+
+    # (3) Pure unimodal abstention check (100 real cells, 0 empty droplets -> all kept!)
+    uni_tsv = tmp_path / "uni.tsv"
+    with uni_tsv.open("w") as fu:
+        for ci in range(100):
+            bc = mk_bc(50000 + ci)
+            for gi in range(25):
+                uid += 1; fu.write(f"{bc}\t{mk_umi(uid)}\t{(ci + gi) % n_genes}\t{(ci + gi) % n_genes}\t0\t0.0\n")
+    ad_uni = quantify_molecules(uni_tsv, genes, txs, whitelist=None)
+    assert int((ad_uni.obs["p_cell"] >= 0.5).sum()) >= 95
+
+    if not shutil.which("g++"):
+        return
+    cpp_src = tmp_path / "test_pcell_parity.cpp"
+    cpp_bin = tmp_path / "test_pcell_parity"
+    hq = Path(__file__).resolve().parents[1] / "src/vernier/_native/vernier_quant.hpp"
+    cpp_src.write_text(
+        f'#include "{hq}"\n#include <fstream>\n#include <iomanip>\n#include <iostream>\n'
+        'int main(int argc, char** argv) {\n'
+        '    using namespace vernier;\n'
+        '    MolAccumulator acc;\n'
+        '    std::ifstream in(argv[1]);\n'
+        '    std::string cb, umi; uint32_t g, t, st; float pep;\n'
+        '    while (in >> cb >> umi >> g >> t >> st >> pep) acc.add(cb, umi, {g}, {t}, st, pep);\n'
+        '    auto qr = run_native_quantification(acc, 200, 200, true, nullptr, true, 4, false);\n'
+        '    std::ofstream out(argv[2]);\n'
+        '    for (size_t i = 0; i < qr.obs_names.size(); ++i)\n'
+        '        out << qr.obs_names[i] << "\\t" << std::setprecision(9) << qr.obs_p_cell[i] << "\\n";\n'
+        '    return 0;\n'
+        '}\n'
+    )
+    subprocess.run(["g++", "-O2", "-std=c++20", "-fopenmp", str(cpp_src), "-o", str(cpp_bin)], check=True)
+    cpp_out = tmp_path / "cpp_pcell.tsv"
+    subprocess.run([str(cpp_bin), str(mol_tsv), str(cpp_out)], check=True)
+    cpp_map = {ln.split("\t")[0]: float(ln.split("\t")[1]) for ln in cpp_out.read_text().splitlines()}
+    called_cpp = {k for k, v in cpp_map.items() if v >= 0.5}
+    assert called_cpp == called_py, f"C++ vs Python called set mismatch: {len(called_cpp ^ called_py)}"
+    max_diff = max(abs(cpp_map[str(k)] - float(v)) for k, v in zip(ad_py.obs_names, ad_py.obs["p_cell"]))
+    assert max_diff < 5e-3, f"C++ vs Python Stage-6b p_cell mismatch: max_diff={max_diff}"

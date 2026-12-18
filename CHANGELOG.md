@@ -2,6 +2,11 @@
 
 All notable changes to VERNIER. Numbers come from the README, release notes, and [`benchmarks/numbers.json`](benchmarks/numbers.json).
 
+## v0.4.3 (2026-12-17)
+
+- Dual-reference EM-unbiased Bhattacharyya ambient cell-caller refinement (Stage 6b, identical C++20/Python, zero UMI cutoff, zero RNG): eliminates 1D Zipf over-calling on deep high-ambient snRNA nuclear-soup plateaus (`489,498 -> 85,998` droplets across 6 SRA snRNA libraries at `97.8%` author recall, `93.0%–99.9%` per library; `2.25%` of author cells inside the soup UMI band pruned).
+- Zero call flips across all `89/89` clean SRA-95 libraries (`96/96` extended), exact `1,228 == 1,228` on `PBMC 2M`, and `300,750 / 300,750` kept across `591` real thinned cell-type stress pairs.
+
 ## Release comparison
 
 | Metric | v0.2.0–v0.2.3 | v0.3.0 / v0.3.1 | v0.4.0 | Notes |
