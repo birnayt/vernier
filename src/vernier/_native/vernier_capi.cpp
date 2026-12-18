@@ -183,6 +183,11 @@ struct GzFastqReader {
         if (!getline(seq) || !skip_line()) {
             throw std::runtime_error("Truncated FASTQ record (incomplete 4-line entry)");
         }
+        // Normalize ASCII sequence letters to uppercase (matching chemistry.py str.upper()); never modify qual.
+        for (char& c : seq) {
+            unsigned char uc = static_cast<unsigned char>(c);
+            if (uc >= 'a' && uc <= 'z') c = static_cast<char>(uc - ('a' - 'A'));
+        }
         if (need_qual) {
             if (!getline(qual)) throw std::runtime_error("Truncated FASTQ record (incomplete 4-line entry)");
         } else {
