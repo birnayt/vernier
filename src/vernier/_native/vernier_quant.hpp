@@ -1604,14 +1604,20 @@ static inline QuantResult run_native_quantification(
                         for (auto& [cg, cr] : comps) pre_mols.push_back({upk, static_cast<uint32_t>(cr.size()), std::move(cg), std::move(cr)});
                     }
 
+                    constexpr uint64_t FB_MASK = 0x7FFFFFFFFFFFFFFFULL;
+                    auto umi_cmp = [&](uint64_t a, uint64_t b) -> int {
+                        if (a == b) return 0;
+                        const bool fa = (a >> 63) != 0, fb = (b >> 63) != 0;
+                        if (fa != fb) return fa ? 1 : -1;
+                        if (!fa) return (a < b) ? -1 : 1;
+                        return acc.umi_fallback_pool[static_cast<size_t>(a & FB_MASK)].compare(
+                            acc.umi_fallback_pool[static_cast<size_t>(b & FB_MASK)]
+                        );
+                    };
+
                     std::sort(pre_mols.begin(), pre_mols.end(), [&](const PreMol& a, const PreMol& b) {
                         if (a.orig_cnt != b.orig_cnt) return a.orig_cnt > b.orig_cnt;
-                        if (a.umi_pk != b.umi_pk) {
-                            bool fa = (a.umi_pk >> 63) != 0, fb = (b.umi_pk >> 63) != 0;
-                            if (fa != fb) return !fa;
-                            if (!fa) return a.umi_pk < b.umi_pk;
-                            return packed_dna_str(a.umi_pk, acc.umi_fallback_pool) < packed_dna_str(b.umi_pk, acc.umi_fallback_pool);
-                        }
+                        if (int c = umi_cmp(a.umi_pk, b.umi_pk); c != 0) return c < 0;
                         return a.g_union < b.g_union;
                     });
 
@@ -1628,6 +1634,17 @@ static inline QuantResult run_native_quantification(
                     umi_u64_idx.reserve(pre_mols.size() * 2 + 16);
                     std::unordered_map<uint64_t, std::vector<uint32_t>> umi_del1_idx;
                     if (has_varlen_umi) umi_del1_idx.reserve(pre_mols.size() * 4 + 16);
+
+                    bool has_fallback_umi = false;
+                    for (const auto& pm : pre_mols) {
+                        if ((pm.umi_pk >> 63) != 0) { has_fallback_umi = true; break; }
+                    }
+                    std::unordered_map<std::string, std::vector<uint32_t>> umi_str_idx;
+                    std::unordered_map<std::string, std::vector<uint32_t>> umi_str_del1_idx;
+                    if (has_fallback_umi) {
+                        umi_str_idx.reserve(pre_mols.size() * 2 + 16);
+                        if (has_varlen_umi) umi_str_del1_idx.reserve(pre_mols.size() * 4 + 16);
+                    }
 
                     std::vector<uint32_t> cand_mids;
                     for (auto& pm : pre_mols) {
@@ -1646,6 +1663,62 @@ static inline QuantResult run_native_quantification(
                                         for (size_t i = 0; i < L; ++i) {
                                             auto it = umi_u64_idx.find(del1_u64(pm.umi_pk, i, L));
                                             if (it != umi_u64_idx.end()) cand_mids.insert(cand_mids.end(), it->second.begin(), it->second.end());
+                                        }
+                                    }
+                                }
+                                if (has_fallback_umi) {
+                                    std::string us = unpack_dna_inline(pm.umi_pk);
+                                    std::string tmp = us;
+                                    for (size_t i = 0; i < L; ++i) {
+                                        char orig = us[i];
+                                        tmp[i] = 'N';
+                                        auto it = umi_str_idx.find(tmp);
+                                        if (it != umi_str_idx.end()) cand_mids.insert(cand_mids.end(), it->second.begin(), it->second.end());
+                                        tmp[i] = orig;
+                                    }
+                                    if (has_varlen_umi) {
+                                        auto itd = umi_str_del1_idx.find(us);
+                                        if (itd != umi_str_del1_idx.end()) cand_mids.insert(cand_mids.end(), itd->second.begin(), itd->second.end());
+                                    }
+                                }
+                            }
+                        } else {
+                            const std::string& us = acc.umi_fallback_pool[static_cast<size_t>(pm.umi_pk & 0x7FFFFFFFFFFFFFFFULL)];
+                            size_t L = us.size();
+                            if (L > 0) {
+                                static constexpr char BASES[5] = {'A', 'C', 'G', 'T', 'N'};
+                                std::string tmp = us;
+                                for (size_t i = 0; i < L; ++i) {
+                                    char orig = us[i];
+                                    for (char alt : BASES) {
+                                        if (alt == orig) continue;
+                                        tmp[i] = alt;
+                                        auto it = umi_str_idx.find(tmp);
+                                        if (it != umi_str_idx.end()) cand_mids.insert(cand_mids.end(), it->second.begin(), it->second.end());
+                                        uint64_t pk_nb = 0;
+                                        if (L <= 28 && pack_dna_inline(tmp, pk_nb)) {
+                                            auto it64 = umi_u64_idx.find(pk_nb);
+                                            if (it64 != umi_u64_idx.end()) cand_mids.insert(cand_mids.end(), it64->second.begin(), it64->second.end());
+                                        }
+                                    }
+                                    tmp[i] = orig;
+                                }
+                                if (has_varlen_umi) {
+                                    auto itd = umi_str_del1_idx.find(us);
+                                    if (itd != umi_str_del1_idx.end()) cand_mids.insert(cand_mids.end(), itd->second.begin(), itd->second.end());
+                                    if (L > 1) {
+                                        std::string del_s;
+                                        del_s.reserve(L - 1);
+                                        for (size_t i = 0; i < L; ++i) {
+                                            del_s.assign(us, 0, i);
+                                            del_s.append(us, i + 1, L - i - 1);
+                                            auto it = umi_str_idx.find(del_s);
+                                            if (it != umi_str_idx.end()) cand_mids.insert(cand_mids.end(), it->second.begin(), it->second.end());
+                                            uint64_t d_pk = 0;
+                                            if (del_s.size() <= 28 && pack_dna_inline(del_s, d_pk)) {
+                                                auto it64 = umi_u64_idx.find(d_pk);
+                                                if (it64 != umi_u64_idx.end()) cand_mids.insert(cand_mids.end(), it64->second.begin(), it64->second.end());
+                                            }
                                         }
                                     }
                                 }
@@ -1668,7 +1741,7 @@ static inline QuantResult run_native_quantification(
                                     if (pm.g_union[ia] < mc.g_union[ib]) ia++; else ib++;
                                 }
                                 if (!share_g) continue;
-                                if (mc.orig_cnt > best_cnt || (mc.orig_cnt == best_cnt && best_m >= 0 && mc.rep_umi < mols[best_m].rep_umi)) {
+                                if (mc.orig_cnt > best_cnt || (mc.orig_cnt == best_cnt && best_m >= 0 && umi_cmp(mc.rep_umi, mols[best_m].rep_umi) < 0)) {
                                     best_cnt = mc.orig_cnt; best_m = static_cast<int>(mid);
                                 }
                             }
@@ -1690,6 +1763,21 @@ static inline QuantResult run_native_quantification(
                                     umi_u64_idx[upk].push_back(mid);
                                     if (has_varlen_umi && L > 1) {
                                         for (size_t i = 0; i < L; ++i) umi_del1_idx[del1_u64(upk, i, L)].push_back(mid);
+                                    }
+                                }
+                            } else {
+                                const std::string& us = acc.umi_fallback_pool[static_cast<size_t>(upk & 0x7FFFFFFFFFFFFFFFULL)];
+                                size_t L = us.size();
+                                if (L > 0) {
+                                    umi_str_idx[us].push_back(mid);
+                                    if (has_varlen_umi && L > 1) {
+                                        std::string del_s;
+                                        del_s.reserve(L - 1);
+                                        for (size_t i = 0; i < L; ++i) {
+                                            del_s.assign(us, 0, i);
+                                            del_s.append(us, i + 1, L - i - 1);
+                                            umi_str_del1_idx[del_s].push_back(mid);
+                                        }
                                     }
                                 }
                             }
