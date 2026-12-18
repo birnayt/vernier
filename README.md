@@ -6,7 +6,7 @@
 
 **v0.4.0** · Universal zero-tuning-knob single-cell read mapper and quantifier: raw FASTQs in, a splice-aware count matrix out, ready for [Meniscus](https://github.com/openevidence/meniscus).
 
-https://github.com/user-attachments/assets/ef5f24b3-3446-48e9-96f6-bd140c9bcd3f
+https://github.com/user-attachments/assets/6743d3ae-928d-4ccf-8abc-e73a460cca18
 
 ## Why VERNIER?
 
