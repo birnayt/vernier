@@ -617,8 +617,22 @@ static std::vector<std::string> split_str(const std::string& s, char delim) {
 static std::string file_stem(const std::string& path) {
     size_t sl = path.find_last_of("/\\");
     std::string fn = (sl == std::string::npos) ? path : path.substr(sl + 1);
-    size_t dot = fn.find('.');
-    return (dot == std::string::npos) ? fn : fn.substr(0, dot);
+    auto strip_ci = [&](const char* suf) -> bool {
+        size_t slen = std::strlen(suf);
+        if (fn.size() <= slen) return false;
+        size_t off = fn.size() - slen;
+        for (size_t i = 0; i < slen; ++i) {
+            unsigned char a = static_cast<unsigned char>(fn[off + i]);
+            unsigned char b = static_cast<unsigned char>(suf[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + ('a' - 'A'));
+            if (a != b) return false;
+        }
+        fn.resize(off);
+        return true;
+    };
+    strip_ci(".gz") || strip_ci(".bgz");
+    strip_ci(".fastq") || strip_ci(".fq") || strip_ci(".fasta") || strip_ci(".fa");
+    return fn;
 }
 
 // Deterministic order-free min-hash K-read reservoir (selects the exact same K sequences regardless of FASTQ read order!)
