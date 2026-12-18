@@ -1438,7 +1438,7 @@ def test_v043_high_soup_snrna_ambient_bhatt_and_cpp_python_parity(tmp_path: Path
         '    return 0;\n'
         '}\n'
     )
-    subprocess.run(["g++", "-O2", "-std=c++20", "-fopenmp", str(cpp_src), "-o", str(cpp_bin)], check=True)
+    subprocess.run(["g++", "-O2", "-std=c++20", *([] if __import__("sys").platform == "darwin" else ["-fopenmp"]), str(cpp_src), "-o", str(cpp_bin)], check=True)
     cpp_out = tmp_path / "cpp_pcell.tsv"
     subprocess.run([str(cpp_bin), str(mol_tsv), str(cpp_out)], check=True)
     cpp_map = {ln.split("\t")[0]: float(ln.split("\t")[1]) for ln in cpp_out.read_text().splitlines()}
